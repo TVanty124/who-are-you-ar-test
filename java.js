@@ -190,8 +190,8 @@
     const CARD_DEPTH_M = 0.08; // how deep the sticker wraps around curves
     // Cards may only touch at a corner: seen from the front, two cards may overlap by at most
     // this share of their width AND this share of their height, so the words stay readable.
-    const CARD_OVERLAP_X = 0.12;
-    const CARD_OVERLAP_Y = 0.15;
+    const CARD_OVERLAP_X = 0.08;
+    const CARD_OVERLAP_Y = 0.1;
     const CARD_MIN_SCALE_WHEN_FULL = 0.55; // when the body fills up, new cards get smaller
     function cardText(category, transcript) {
         const t = transcript.trim();
@@ -252,7 +252,7 @@
     // colour that stays easy to read on it.
     const CARD_THEMES = {
         Positive: { bg: '#E88AB8', edge: '#b8467f', text: '#2b0a1b', meta: 'rgba(43,10,27,0.7)', avatar: '#ffffff', figure: '#b8467f' },
-        Neutral: { bg: '#87CEEB', edge: '#3f93b8', text: '#0b2a38', meta: 'rgba(11,42,56,0.7)', avatar: '#ffffff', figure: '#3f93b8' },
+        Neutral: { bg: '#ffffff', edge: '#8c8c8c', text: '#1a1a1a', meta: 'rgba(0,0,0,0.6)', avatar: '#8a9bb0', figure: '#ffffff' },
         Negative: { bg: '#263A72', edge: '#0f1a3d', text: '#ffffff', meta: 'rgba(255,255,255,0.75)', avatar: '#ffffff', figure: '#263A72' },
     };
     /** Draws one comment card; returns its height in pixels. */
@@ -319,7 +319,7 @@
             b.fromBufferAttribute(pos, i + 1);
             c.fromBufferAttribute(pos, i + 2);
             n.subVectors(c, b).cross(a.clone().sub(b)).normalize();
-            if (n.dot(normal) < 0.15) continue;
+            if (n.dot(normal) < 0.15 || n.z < 0.2) continue; // also drop bits turned away from the viewer
             for (let k = 0; k < 3; k += 1) {
                 keepPos.push(pos.getX(i + k), pos.getY(i + k), pos.getZ(i + k));
                 keepUv.push(uv.getX(i + k), uv.getY(i + k));
@@ -373,7 +373,7 @@
             persona.mesh.add(this.group);
         }
         /** Sticks a comment card onto the body at a spot (position + outward normal). */
-        spawn(category, spot, transcript, scale = 1) {
+        spawn(category, spot, transcript, scale = 1, { flatAllowed = true, isVisible = null } = {}) {
             this.count += 1;
             const text = cardText(category, transcript);
             const canvas = document.createElement('canvas');
@@ -389,14 +389,16 @@
                 transparent: true,
                 toneMapped: false,
                 depthWrite: false,
-                // Drawn on top of the body, so no part of the card (chin, crossed arm...) hides it;
-                // newer cards on top of older ones (renderOrder). Hidden when seen from behind.
-                depthTest: false,
+                // Lies on the skin: a small depth offset keeps it just above the body; newer cards
+                // on top of older ones. Spots where the body would hide part of it are skipped.
+                polygonOffset: true,
+                polygonOffsetFactor: -4,
+                polygonOffsetUnits: -8 - Math.min(this.count, 200),
             });
             // narrower stickers on thin parts (arms, legs, neck), so they do not hang off the edge
             const thin = ['upper-arm', 'forearm', 'hand', 'calf', 'foot', 'neck', 'nose', 'ear'].includes(spot.part);
-            const width = CARD_WIDTH_M * scale * (thin ? 0.7 : 1);
-            const height = width * (pxH / CARD_PX_W);
+            let width = CARD_WIDTH_M * scale * (thin ? 0.7 : 1);
+            let height = width * (pxH / CARD_PX_W);
             // Upright on the body: the card's face follows the surface normal, its top points up.
             const normal = (spot.normal ?? new THREE.Vector3(0, 0, 1).applyQuaternion(spot.quaternion)).clone().normalize();
             const up = new THREE.Vector3(0, 1, 0);
@@ -406,29 +408,26 @@
             const localQuaternion = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(xAxis, yAxis, normal));
             const model = this.persona.mesh;
             let geometry = null;
-            if (spot.object) {
-                model.updateMatrixWorld(true);
-                const worldScale = model.getWorldScale(new THREE.Vector3()).x;
-                const worldPosition = spot.position.clone().applyMatrix4(model.matrixWorld);
-                const worldQuaternion = model.getWorldQuaternion(new THREE.Quaternion()).multiply(localQuaternion);
-                geometry = new DecalGeometry(
-                    spot.object,
-                    worldPosition,
-                    new THREE.Euler().setFromQuaternion(worldQuaternion),
-                    new THREE.Vector3(width * worldScale, height * worldScale, CARD_DEPTH_M * worldScale),
-                );
-                if (geometry.getAttribute('position')?.count) {
-                    // DecalGeometry is in world space; the card is a child of the persona.
-                    geometry.applyMatrix4(model.matrixWorld.clone().invert());
-                    geometry.translate(-spot.position.x, -spot.position.y, -spot.position.z);
-                    geometry = keepFrontFaces(geometry, normal);
-                }
-                // The card must show in full: if the body under it has gaps or turns away (neck
-                // under the chin, between arm and body...), use a flat card instead.
-                if (geometry && (uvCoverage(geometry) < 0.97 || depthRange(geometry, normal) > 0.03)) {
-                    geometry.dispose();
-                    geometry = null;
-                }
+            // Try the full size, then a bit smaller, so it fits on narrower parts (legs, arms).
+            const fullWidth = width;
+            // only where the skin faces the viewer well (not under the chin or round the side)
+            for (const shrink of spot.object && normal.z > 0.6 ? [1, 0.8, 0.65] : []) {
+                width = fullWidth * shrink;
+                height = width * (pxH / CARD_PX_W);
+                if (isVisible && !isVisible(spot.position, xAxis, yAxis, width, height)) continue;
+                geometry = this.stickerGeometry(spot, localQuaternion, normal, width, height);
+                if (geometry) break;
+            }
+            if (!geometry) {
+                width = fullWidth;
+                height = width * (pxH / CARD_PX_W);
+            }
+            if (!geometry && !flatAllowed) {
+                // let the caller try another spot
+                this.count -= 1;
+                texture.dispose();
+                material.dispose();
+                return null;
             }
             const holder = new THREE.Group();
             holder.position.copy(spot.position);
@@ -443,6 +442,7 @@
                 card = new THREE.Mesh(new THREE.PlaneGeometry(width, height), material);
                 card.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(side, top, face));
                 card.position.addScaledVector(normal, 0.012);
+                material.depthTest = false; // rare: keep it fully readable
             }
             card.name = `impression-comment-${this.count}`;
             card.renderOrder = 10 + this.count;
@@ -454,6 +454,33 @@
             holder.userData.w = width;
             holder.userData.h = height;
             return holder;
+        }
+        /**
+         * The card projected onto the body along its normal (wraps over the curves), or null when
+         * it would not show in full there (gaps, folds, too curved).
+         */
+        stickerGeometry(spot, localQuaternion, normal, width, height) {
+            const model = this.persona.mesh;
+            model.updateMatrixWorld(true);
+            const worldScale = model.getWorldScale(new THREE.Vector3()).x;
+            const worldPosition = spot.position.clone().applyMatrix4(model.matrixWorld);
+            const worldQuaternion = model.getWorldQuaternion(new THREE.Quaternion()).multiply(localQuaternion);
+            let geometry = new DecalGeometry(
+                spot.object,
+                worldPosition,
+                new THREE.Euler().setFromQuaternion(worldQuaternion),
+                new THREE.Vector3(width * worldScale, height * worldScale, CARD_DEPTH_M * worldScale),
+            );
+            if (!geometry.getAttribute('position')?.count) return null;
+            // DecalGeometry is in world space; the card is a child of the persona.
+            geometry.applyMatrix4(model.matrixWorld.clone().invert());
+            geometry.translate(-spot.position.x, -spot.position.y, -spot.position.z);
+            geometry = keepFrontFaces(geometry, normal);
+            if (geometry && (uvCoverage(geometry) < 0.97 || depthRange(geometry, normal) > 0.045)) {
+                geometry.dispose();
+                return null;
+            }
+            return geometry;
         }
         clear() {
             for (const { holder, texture, card } of this.cards) {
@@ -2195,8 +2222,25 @@
                 size = cardSize(category, transcript, scale);
                 spot = this.findFreePatchSpot(region, size);
             }
+            // Stick it where the whole card lies on even, visible skin; try other nearby free spots
+            // when a spot is too curved (neck, chin) or partly behind an arm.
             // The card is a child of the persona, so it follows it when it is placed in AR.
-            const flower = this.flowers.spawn(category, spot, transcript, scale);
+            const isVisible = (position, xAxis, yAxis, w, h) => this.cardSeenWhole(position, xAxis, yAxis, w, h);
+            this.rejectedSpots = new Set();
+            let flower = null;
+            for (let attempt = 0; attempt < 40 && !flower; attempt += 1) {
+                flower = this.flowers.spawn(category, spot, transcript, scale, { flatAllowed: false, isVisible });
+                if (flower || !spot.source) break;
+                // skip this spot and its close neighbours (same bump of the body)
+                for (const other of this.spotCache?.spots ?? [])
+                    if (other.position.distanceTo(spot.source.position) < 0.05) this.rejectedSpots.add(other);
+                this.rejectedSpots.add(spot.source);
+                const next = this.findFreePatchSpot(region, size);
+                if (!next.source || this.rejectedSpots.has(next.source)) break;
+                spot = next;
+            }
+            this.rejectedSpots = null;
+            flower ??= this.flowers.spawn(category, spot, transcript, scale);
             flower.userData.size = Math.max(flower.userData.w, flower.userData.h);
             flower.userData.part = spot.part;
             flower.userData.region = region;
@@ -2299,6 +2343,7 @@
                     let best = null;
                     for (const spot of spots) {
                         if (allowed && !allowed.includes(spot.part)) continue;
+                        if (this.rejectedSpots?.has(spot)) continue;
                         const distance = spot.position.distanceTo(anchor);
                         if (best && distance >= best.distance) continue;
                         const r = room(spot.position);
@@ -2325,8 +2370,40 @@
             probe.rotateZ(Math.random() * Math.PI * 2);
             return {
                 part: spot.part, object: spot.object, normal: spot.normal, position: spot.position.clone(),
-                quaternion: probe.quaternion.clone(), distance: found.distance, room: found.room,
+                quaternion: probe.quaternion.clone(), distance: found.distance, room: found.room, source: spot,
             };
+        }
+        /**
+         * Seen from the front, does the whole card lie on the body with nothing in front of it?
+         * Rays from the front at its corners and edges must meet the skin near the card, not a
+         * chin or arm in front of it, and not miss the body.
+         */
+        cardSeenWhole(position, xAxis, yAxis, w, h) {
+            const cache = this.spotCache;
+            if (!cache?.parts) return true;
+            const model = this.persona.mesh;
+            const toWorld = model.matrixWorld;
+            const point = new THREE.Vector3();
+            const normal = new THREE.Vector3().crossVectors(xAxis, yAxis).normalize();
+            const toLocal = model.matrixWorld.clone().invert();
+            cache.raycaster.firstHitOnly = true;
+            for (const fx of [-0.48, -0.32, -0.16, 0, 0.16, 0.32, 0.48]) {
+                for (const fy of [-0.46, -0.15, 0.15, 0.46]) {
+                    point.copy(position).addScaledVector(xAxis, fx * w).addScaledVector(yAxis, fy * h);
+                    // from where a visitor's eyes are (1.5 m in front, eye height), so a chin or
+                    // arm that would hide part of the card from there counts
+                    const origin = new THREE.Vector3(0, PERSONA_EYE_HEIGHT, 1.5).applyMatrix4(toWorld);
+                    const target = point.clone().applyMatrix4(toWorld);
+                    cache.raycaster.set(origin, target.sub(origin).normalize());
+                    const hit = cache.raycaster.intersectObjects(cache.parts, false)[0];
+                    if (!hit) return false;
+                    // how far the skin met there lies above (+) or below (-) the card, along its normal
+                    const skin = hit.point.clone().applyMatrix4(toLocal);
+                    const height = skin.sub(point).dot(normal);
+                    if (height > 0.015 || height < -0.07) return false;
+                }
+            }
+            return true;
         }
         /**
          * How much room a card of this size ({w, h} in metres) has at this position, seen from the
