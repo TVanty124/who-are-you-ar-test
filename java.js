@@ -198,6 +198,40 @@
         // no words (a button was pressed): the button's own word
         return t ? t.charAt(0).toUpperCase() + t.slice(1) : ({ Negative: 'Distant', Neutral: 'Calm', Positive: 'Friendly' }[category] ?? category);
     }
+    // Comments for a button press without words: [body region, {Positive, Neutral, Negative}].
+    const BUTTON_COMMENTS = [
+        ['face', { Positive: ['Such a kind face', 'Friendly face!', 'Looks so approachable'], Neutral: ['Calm face', 'Hard to read his face', 'Quiet look on his face'], Negative: ['Looks a bit cold', 'Seems unfriendly', 'Kind of a serious face'] }],
+        ['eyes', { Positive: ['Warm eyes', 'Nice eyes!', 'His eyes look kind'], Neutral: ['Calm eyes', 'Thoughtful eyes', 'Eyes look focused'], Negative: ['His eyes look tired', 'Kind of a cold stare', 'Looks a bit sleepy'] }],
+        ['mouth', { Positive: ['Lovely smile', 'Nice smile!', 'Smile looks genuine'], Neutral: ['Not really smiling', 'Neutral expression', 'Lips pressed, calm'], Negative: ['Looks a bit grumpy', 'No smile at all', 'Seems annoyed'] }],
+        ['hair', { Positive: ['Cool hair!', 'Love the hairstyle', 'Hair looks great'], Neutral: ['Simple haircut', 'Ordinary hair', 'Short hair'], Negative: ['Messy hair', 'Weird hairstyle', 'Needs a haircut'] }],
+        ['shoulders', { Positive: ['Strong shoulders', 'Stands confident', 'Nice posture'], Neutral: ['Relaxed shoulders', 'Average build', 'Standing still'], Negative: ['Shoulders look tense', 'Slouching a bit', 'Looks stiff'] }],
+        ['chest', { Positive: ['Nice shirt!', 'Stylish top', 'Dresses well'], Neutral: ['Plain shirt', 'Simple outfit', 'Basic T-shirt'], Negative: ['Boring shirt', 'Shirt looks cheap', 'Outfit is a bit sloppy'] }],
+        ['belly', { Positive: ['Looks fit', 'Healthy looking', 'Good shape'], Neutral: ['Average body', 'Normal build', 'Regular size'], Negative: ['Looks a bit fat', 'Belly sticks out', 'Seems out of shape'] }],
+        ['arms', { Positive: ['Strong arms', 'Looks athletic', 'Nice arms'], Neutral: ['Arms crossed?', 'Thin arms', 'Average arms'], Negative: ['Skinny arms', 'Looks weak', 'Arms look awkward'] }],
+        ['hands', { Positive: ['Gentle hands', 'Nice hands', 'Looks relaxed'], Neutral: ['Hands in pockets', 'Ordinary hands', 'Hands at his side'], Negative: ['Fidgety hands', 'Looks nervous', 'Hands seem tense'] }],
+        ['legs', { Positive: ['Nice jeans!', 'Long legs', 'Cool trousers'], Neutral: ['Plain trousers', 'Regular jeans', 'Standing casually'], Negative: ['Baggy pants', 'Odd way of standing', 'Trousers too loose'] }],
+        ['feet', { Positive: ['Nice shoes!', 'Love the sneakers', 'Cool shoes'], Neutral: ['Normal shoes', 'Simple sneakers', 'White shoes'], Negative: ['Dirty shoes', 'Ugly shoes', 'Shoes look old'] }],
+    ];
+    function buttonComment(category, region) {
+        const phrases = (BUTTON_COMMENTS.find(([r]) => r === region) ?? BUTTON_COMMENTS[0])[1];
+        const list = phrases[category] ?? phrases.Neutral;
+        return list[Math.floor(Math.random() * list.length)];
+    }
+    /** Which comment group fits a body part (and, on the head/torso, the height on the body). */
+    function regionOfPart(part, position) {
+        const y = position?.y ?? 1.2;
+        const pick = (options) => options[Math.floor(Math.random() * options.length)];
+        switch (part) {
+            case 'head': return y > 1.7 ? 'hair' : y > 1.63 ? pick(['eyes', 'hair']) : y > 1.58 ? pick(['face', 'eyes']) : pick(['mouth', 'face']);
+            case 'nose': case 'ear': case 'neck': return 'face';
+            case 'shoulder': return 'shoulders';
+            case 'upper-arm': case 'forearm': return 'arms';
+            case 'hand': return 'hands';
+            case 'thigh': case 'calf': return 'legs';
+            case 'foot': return 'feet';
+            default: return y > 1.35 ? 'shoulders' : y > 1.12 ? 'chest' : y > 0.95 ? 'belly' : 'legs';
+        }
+    }
     let measureCanvas;
     /** Card size in metres (width, height) for this text at this scale. */
     function cardSize(category, transcript, scale = 1) {
@@ -2209,28 +2243,37 @@
          * (torso), or else the face. It lands on the closest free spot to that point.
          */
         addPatch(category, transcript = '') {
-            const region = regionFromTranscript(transcript);
-            const score = transcript
+            const pressedOnly = !transcript.trim();
+            let region = regionFromTranscript(transcript);
+            let comment = transcript;
+            if (pressedOnly) {
+                // A button without words: a random place on the body with a matching comment.
+                region = BUTTON_COMMENTS[Math.floor(Math.random() * BUTTON_COMMENTS.length)][0];
+                comment = buttonComment(category, region);
+            }
+            const score = !pressedOnly
                 ? classifyTranscript(transcript).score
                 : category === 'Positive' ? 1 : category === 'Negative' ? -1 : 0;
             // Cards never cover each other's words: when there is no free room left for this
             // size, try smaller cards before settling on the least crowded spot.
             let scale = 1;
-            let size = cardSize(category, transcript, scale);
+            let size = cardSize(category, comment, scale);
             let spot = this.findFreePatchSpot(region, size);
             while (spot.room !== undefined && spot.room < 0 && scale > CARD_MIN_SCALE_WHEN_FULL) {
                 scale = Math.max(CARD_MIN_SCALE_WHEN_FULL, scale * 0.8);
-                size = cardSize(category, transcript, scale);
+                size = cardSize(category, comment, scale);
                 spot = this.findFreePatchSpot(region, size);
             }
             // Stick it where the whole card lies on even, visible skin; try other nearby free spots
             // when a spot is too curved (neck, chin) or partly behind an arm.
             // The card is a child of the persona, so it follows it when it is placed in AR.
             const isVisible = (position, xAxis, yAxis, w, h) => this.cardSeenWhole(position, xAxis, yAxis, w, h);
+            // A button comment matches the place it really lands on (it may move off a full area).
+            const commentFor = (where) => (pressedOnly ? buttonComment(category, regionOfPart(where.part, where.position)) : comment);
             this.rejectedSpots = new Set();
             let flower = null;
             for (let attempt = 0; attempt < 40 && !flower; attempt += 1) {
-                flower = this.flowers.spawn(category, spot, transcript, scale, { flatAllowed: false, isVisible });
+                flower = this.flowers.spawn(category, spot, commentFor(spot), scale, { flatAllowed: false, isVisible });
                 if (flower || !spot.source) break;
                 // skip this spot and its close neighbours (same bump of the body)
                 for (const other of this.spotCache?.spots ?? [])
@@ -2241,7 +2284,7 @@
                 spot = next;
             }
             this.rejectedSpots = null;
-            flower ??= this.flowers.spawn(category, spot, transcript, scale);
+            flower ??= this.flowers.spawn(category, spot, commentFor(spot), scale);
             flower.userData.size = Math.max(flower.userData.w, flower.userData.h);
             flower.userData.part = spot.part;
             flower.userData.region = region;
@@ -2391,9 +2434,9 @@
             for (const fx of [-0.48, -0.32, -0.16, 0, 0.16, 0.32, 0.48]) {
                 for (const fy of [-0.46, -0.15, 0.15, 0.46]) {
                     point.copy(position).addScaledVector(xAxis, fx * w).addScaledVector(yAxis, fy * h);
-                    // from where a visitor's eyes are (1.5 m in front, eye height), so a chin or
-                    // arm that would hide part of the card from there counts
-                    const origin = new THREE.Vector3(0, PERSONA_EYE_HEIGHT, 1.5).applyMatrix4(toWorld);
+                    // from where the visitor's eyes are now, so a chin or arm that would hide part
+                    // of the card from there counts
+                    const origin = this.camera.getWorldPosition(new THREE.Vector3());
                     const target = point.clone().applyMatrix4(toWorld);
                     cache.raycaster.set(origin, target.sub(origin).normalize());
                     const hit = cache.raycaster.intersectObjects(cache.parts, false)[0];
