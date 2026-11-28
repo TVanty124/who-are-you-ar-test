@@ -1305,7 +1305,7 @@
     // Online speech-to-text (Groq Whisper large, through our own Cloudflare Worker that keeps the
     // key secret). Fast and accurate; when it is empty or fails, the headset's own model is used.
     // Can also be set for a test with ?stt=https://....workers.dev
-    const CLOUD_STT_URL = '';
+    const CLOUD_STT_URL = 'https://whoareyou.tuongvan120407.workers.dev/';
     const SPEECH_LEVEL = 0.02; // RMS level counted as speaking
     const END_SILENCE_MS = 750; // pause after speech that ends the recording
     const MAX_RECORD_MS = 9000;
