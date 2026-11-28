@@ -53,9 +53,9 @@
     // rounded outer petals, five smaller lighter inner petals and a soft heart. Petals are slightly
     // cupped, the flower opens with a small twist and then sways very gently. Every impression adds
     // a new flower, so all earlier contributions stay visible; flowers never overlap.
-    const FLOWER_SIZE_MIN = 0.12; // flower diameter in metres (on the 1.77 m persona)
-    const FLOWER_SIZE_MAX = 0.2;
-    const FLOWER_MIN_SIZE_WHEN_FULL = 0.07; // when the body fills up, new flowers get smaller
+    const FLOWER_SIZE_MIN = 0.09; // flower diameter in metres (on the 1.77 m persona)
+    const FLOWER_SIZE_MAX = 0.15;
+    const FLOWER_MIN_SIZE_WHEN_FULL = 0.055; // when the body fills up, new flowers get smaller
     const FLOWER_BLOOM_MS = 900;
     const WHITE = new THREE.Color(0xffffff);
     let petalGeometry;
