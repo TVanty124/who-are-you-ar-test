@@ -1,0 +1,238 @@
+:root {
+  font-family: Inter, system-ui, Avenir, Helvetica, Arial, sans-serif;
+  line-height: 1.5;
+  font-weight: 400;
+
+  color-scheme: light dark;
+  color: rgba(255, 255, 255, 0.87);
+  background-color: #242424;
+
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  margin: 0;
+  display: flex;
+  place-items: center;
+  min-width: 320px;
+  min-height: 100vh;
+  overflow: hidden;
+}
+
+#app {
+  width: 100vw;
+  height: 100vh;
+}
+
+#ui-overlay {
+  position: absolute;
+  top: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(0, 0, 0, 0.7);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
+  padding: 20px;
+  border-radius: 12px;
+  text-align: center;
+  color: white;
+  pointer-events: auto;
+  z-index: 10;
+  user-select: none;
+}
+
+.question {
+  margin-bottom: 20px;
+  font-size: 1.2rem;
+  font-weight: bold;
+}
+
+.button-container {
+  display: flex;
+  gap: 10px;
+  justify-content: center;
+}
+
+button {
+  border-radius: 8px;
+  border: 1px solid transparent;
+  padding: 0.6em 1.2em;
+  font-size: 1em;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.25s, filter 0.2s, transform 0.15s;
+  color: white;
+}
+
+button:hover {
+  filter: brightness(1.2);
+}
+
+button:active {
+  filter: brightness(0.8);
+  transform: scale(0.97);
+}
+
+button:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.8);
+  outline-offset: 2px;
+}
+
+/* >>> CHANGE 1 (CSS): hover on Distant / Calm / Friendly.
+   Lights up AND grows from its own centre. Change --hover-scale to 2 for a bigger pop. */
+.button-container button {
+  --hover-scale: 1.5;
+  --glow: rgba(255, 255, 255, 0.6);
+  position: relative;
+  transform-origin: center center;
+  transition: border-color 0.25s, filter 0.2s, box-shadow 0.2s,
+    transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@media (hover: hover) {
+  .button-container button:hover {
+    transform: scale(var(--hover-scale));
+    filter: brightness(1.25);
+    box-shadow: 0 0 18px 4px var(--glow);
+    z-index: 2; /* the enlarged button sits on top of its neighbours */
+  }
+}
+
+/* keep the press feedback, relative to the enlarged size (must stay after :hover) */
+.button-container button:active {
+  transform: scale(calc(var(--hover-scale) * 0.95));
+  filter: brightness(0.85);
+}
+
+#btn-negative { --glow: rgba(110, 140, 230, 0.8); }
+#btn-neutral  { --glow: rgba(135, 206, 235, 0.85); }
+#btn-positive { --glow: rgba(232, 138, 184, 0.85); }
+
+#btn-negative { background-color: #263A72; }
+#btn-neutral { background-color: #87CEEB; color: #333; }
+#btn-positive { background-color: #E88AB8; }
+
+.voice-container {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid rgba(255, 255, 255, 0.15);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.placement-controls {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.placement-controls button {
+  background: #334155;
+  border-color: rgba(255, 255, 255, 0.35);
+  min-width: 78px;
+}
+
+.placement-controls button[data-placement="confirm"] {
+  background: #15803d;
+  min-width: 150px;
+}
+
+#btn-voice {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background-color: #6d3bd4;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 999px;
+  padding: 0.6em 1.4em;
+}
+
+#btn-voice:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+  filter: none;
+}
+
+#btn-voice.is-listening {
+  background-color: #b0335f;
+  animation: voice-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes voice-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(232, 138, 184, 0.6); }
+  50% { box-shadow: 0 0 0 8px rgba(232, 138, 184, 0); }
+}
+
+.voice-status {
+  font-size: 0.85rem;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.voice-status[data-state='listening'] { color: #E88AB8; }
+.voice-status[data-state='analysing'] { color: #87CEEB; }
+.voice-status[data-state='result'] { color: #9be29b; }
+.voice-status[data-state='error'] { color: #ff8f8f; }
+
+.voice-transcript {
+  max-width: 320px;
+  font-size: 0.9rem;
+  font-style: italic;
+  color: rgba(255, 255, 255, 0.85);
+  overflow-wrap: anywhere;
+}
+
+.ar-container {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.15);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+#btn-exit-ar {
+  background-color: #b0335f;
+  border-radius: 999px;
+  padding: 0.5em 1.2em;
+}
+
+#btn-exit-ar[hidden] {
+  display: none;
+}
+
+.ar-status {
+  max-width: 320px;
+  font-size: 0.8rem;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.ar-status[data-state='error'] {
+  color: #ffd27d;
+}
+/* Laptop voice station (index.html?station) reuses the panel styles above. */
+#ui-overlay.station {
+  top: 50%;
+  transform: translate(-50%, -50%);
+  max-width: 420px;
+}
+
+.station-help {
+  font-size: 0.9rem;
+  color: rgba(255, 255, 255, 0.75);
+}
+
+/* Nothing to show (no AR message, not in AR): drop the empty section. */
+.ar-container:has(#btn-exit-ar[hidden]):has(.ar-status:empty) {
+  display: none;
+}
