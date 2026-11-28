@@ -47,50 +47,63 @@
     // Persona height; every model is scaled to it.
     const MODEL_REFERENCE_DIMENSION = 1.77;
     // ---------------------------------------------------------------------------
-    // Impression flowers (glowing particle flowers that bloom on the persona)
+    // Impression flowers
     // ---------------------------------------------------------------------------
-    // Each impression becomes a small flower made of soft glowing particles, in the colour of the
-    // impression, that opens up on the body and keeps gently breathing. A faint field of white
-    // particles shimmers over the whole persona and flashes the colour of each new impression.
-    // Every impression adds a new flower, so all earlier contributions stay visible.
-    const FLOWER_PARTICLES = 240;
-    const FLOWER_POINT_SIZE = 0.014;
-    const FLOWER_SIZE_MIN = 0.16; // flower diameter in metres (on the 1.77 m persona)
-    const FLOWER_SIZE_MAX = 0.28;
-    const FLOWER_BLOOM_MS = 1100;
-    const FIELD_PARTICLES = 260;
+    // Each impression blooms as a flower on the body, in the colour of the impression: five
+    // rounded outer petals, five smaller lighter inner petals and a soft heart. Petals are slightly
+    // cupped, the flower opens with a small twist and then sways very gently. Every impression adds
+    // a new flower, so all earlier contributions stay visible; flowers never overlap.
+    const FLOWER_SIZE_MIN = 0.12; // flower diameter in metres (on the 1.77 m persona)
+    const FLOWER_SIZE_MAX = 0.2;
+    const FLOWER_MIN_SIZE_WHEN_FULL = 0.07; // when the body fills up, new flowers get smaller
+    const FLOWER_BLOOM_MS = 900;
     const WHITE = new THREE.Color(0xffffff);
-    let glowSprite;
-    function getGlowSprite() {
-        if (glowSprite) return glowSprite;
-        const size = 64;
-        const canvas = document.createElement('canvas');
-        canvas.width = canvas.height = size;
-        const ctx = canvas.getContext('2d');
-        const gradient = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
-        gradient.addColorStop(0, 'rgba(255, 255, 255, 1)');
-        gradient.addColorStop(0.35, 'rgba(255, 255, 255, 0.9)');
-        gradient.addColorStop(1, 'rgba(255, 255, 255, 0)');
-        ctx.fillStyle = gradient;
-        ctx.fillRect(0, 0, size, size);
-        glowSprite = new THREE.CanvasTexture(canvas);
-        glowSprite.colorSpace = THREE.SRGBColorSpace;
-        return glowSprite;
+    let petalGeometry;
+    /** One petal, 1 unit long from its base (0,0) to its tip, cupped upwards towards the tip. */
+    function getPetalGeometry() {
+        if (petalGeometry) return petalGeometry;
+        const shape = new THREE.Shape();
+        shape.moveTo(0, 0);
+        shape.bezierCurveTo(0.28, 0.08, 0.46, 0.56, 0.3, 0.86); // rounded petal
+        shape.quadraticCurveTo(0, 1.12, -0.3, 0.86);
+        shape.bezierCurveTo(-0.46, 0.56, -0.28, 0.08, 0, 0);
+        const geometry = new THREE.ShapeGeometry(shape, 20);
+        const position = geometry.getAttribute('position');
+        for (let i = 0; i < position.count; i += 1) {
+            const y = position.getY(i);
+            const x = position.getX(i);
+            position.setZ(i, 0.22 * y * y + 0.18 * x * x); // cup: tips and edges curl up a little
+        }
+        geometry.computeVertexNormals();
+        petalGeometry = geometry;
+        return geometry;
     }
-    /** Category colour, lifted a little so dark colours (navy) still glow. */
-    function glowColor(category) {
-        const color = new THREE.Color(CATEGORY_COLORS[category]);
-        const hsl = { h: 0, s: 0, l: 0 };
-        color.getHSL(hsl);
-        if (category === 'Neutral') return color;
-        return color.setHSL(hsl.h, Math.min(0.95, Math.max(0.7, hsl.s)), Math.min(0.8, Math.max(0.5, hsl.l)));
+    const heartGeometry = new THREE.SphereGeometry(0.5, 20, 12);
+    const flowerMaterials = {};
+    function flowerMaterial(category, layer) {
+        const key = `${category}-${layer}`;
+        if (flowerMaterials[key]) return flowerMaterials[key];
+        const base = new THREE.Color(CATEGORY_COLORS[category]);
+        let color = base;
+        if (layer === 'inner') color = base.clone().lerp(WHITE, category === 'Neutral' ? 0 : 0.35);
+        if (layer === 'heart') color = category === 'Neutral' ? new THREE.Color('#f4d77a') : base.clone().lerp(WHITE, 0.7);
+        const material = new THREE.MeshStandardMaterial({
+            color,
+            roughness: 0.55,
+            metalness: 0,
+            side: THREE.DoubleSide,
+            emissive: color,
+            emissiveIntensity: category === 'Negative' ? 0.28 : 0.12, // keeps navy readable in AR
+            polygonOffset: true,
+            polygonOffsetFactor: -2,
+            polygonOffsetUnits: -2,
+        });
+        flowerMaterials[key] = material;
+        return material;
     }
     class FlowerField {
         group = new THREE.Group();
         flowers = [];
-        field = null;
-        fieldFlash = new THREE.Color(0xffffff);
-        fieldFlashStart = -Infinity;
         constructor(persona) {
             this.persona = persona;
             this.group.name = 'impression-flowers';
@@ -99,165 +112,57 @@
         static randomSize() {
             return THREE.MathUtils.lerp(FLOWER_SIZE_MIN, FLOWER_SIZE_MAX, Math.random());
         }
-        /** The shimmering white particle field over the persona's surface. */
-        rebuildField() {
-            if (this.field) {
-                this.group.remove(this.field.points);
-                this.field.geometry.dispose();
-            }
-            const model = this.persona.mesh;
-            model.updateMatrixWorld(true);
-            const toLocal = model.matrixWorld.clone().invert();
-            const parts = this.persona.skinParts.filter((part) => part.geometry?.getAttribute('position'));
-            if (!parts.length) return;
-            const base = new Float32Array(FIELD_PARTICLES * 3);
-            const point = new THREE.Vector3();
-            const normal = new THREE.Vector3();
-            const normalMatrix = new THREE.Matrix3();
-            const matrix = new THREE.Matrix4();
-            for (let i = 0; i < FIELD_PARTICLES; i += 1) {
-                const part = parts[Math.floor(Math.random() * parts.length)];
-                const positions = part.geometry.getAttribute('position');
-                const normals = part.geometry.getAttribute('normal');
-                const index = Math.floor(Math.random() * positions.count);
-                matrix.multiplyMatrices(toLocal, part.matrixWorld);
-                point.fromBufferAttribute(positions, index).applyMatrix4(matrix);
-                if (normals) {
-                    normalMatrix.getNormalMatrix(matrix);
-                    normal.fromBufferAttribute(normals, index).applyMatrix3(normalMatrix).normalize();
-                    point.addScaledVector(normal, 0.01);
-                }
-                point.toArray(base, i * 3);
-            }
-            const geometry = new THREE.BufferGeometry();
-            geometry.setAttribute('position', new THREE.BufferAttribute(base.slice(), 3));
-            const material = new THREE.PointsMaterial({
-                color: 0xffffff, size: 0.016, sizeAttenuation: true, map: getGlowSprite(),
-                transparent: true, opacity: 0.5, depthWrite: false, toneMapped: false,
-            });
-            const points = new THREE.Points(geometry, material);
-            points.name = 'impression-particle-field';
-            points.frustumCulled = false;
-            points.renderOrder = 2;
-            this.group.add(points);
-            this.field = {
-                points, geometry, material, base,
-                phases: Float32Array.from({ length: FIELD_PARTICLES }, () => Math.random() * Math.PI * 2),
-            };
-        }
-        /**
-         * Adds a flower at a spot (position + orientation facing out of the body). Particles fill
-         * five rounded petals around a bright heart; the flower opens from its centre.
-         */
+        /** Adds a flower at a spot (position + orientation facing out of the body). */
         spawn(category, spot, size) {
-            const color = glowColor(category);
-            const heart = color.clone().lerp(WHITE, 0.55);
-            const radius = size / 2;
-            const petals = 5;
-            const offset = Math.random() * Math.PI * 2;
-            const target = new Float32Array(FLOWER_PARTICLES * 3);
-            const colors = new Float32Array(FLOWER_PARTICLES * 3);
-            const phases = new Float32Array(FLOWER_PARTICLES);
-            const tint = new THREE.Color();
-            for (let i = 0; i < FLOWER_PARTICLES; i += 1) {
-                const i3 = i * 3;
-                let x;
-                let y;
-                if (i < FLOWER_PARTICLES * 0.14) {
-                    // heart of the flower
-                    const angle = Math.random() * Math.PI * 2;
-                    const r = radius * 0.16 * Math.sqrt(Math.random());
-                    x = Math.cos(angle) * r;
-                    y = Math.sin(angle) * r;
-                    tint.copy(heart);
-                } else {
-                    // five rounded petals: each is a leaf shape from the heart to its tip
-                    const angle = offset + (Math.floor(Math.random() * petals) / petals) * Math.PI * 2;
-                    const u = 0.1 + 0.9 * Math.pow(Math.random(), 0.6); // along the petal
-                    const width = Math.pow(Math.sin(Math.PI * Math.min(u, 0.98)), 0.8) * 0.48; // round, widest past the middle
-                    const v = (Math.random() * 2 - 1) * width * Math.sqrt(Math.random()); // across it
-                    x = radius * (u * Math.cos(angle) - v * Math.sin(angle));
-                    y = radius * (u * Math.sin(angle) + v * Math.cos(angle));
-                    // petals are lighter at the heart and full colour towards the tip
-                    tint.copy(color).lerp(WHITE, (1 - u) * 0.45).offsetHSL(0, 0, (Math.random() - 0.5) * 0.1);
+            const flower = new THREE.Group();
+            flower.name = `impression-flower-${category}-${Date.now()}`;
+            const petals = [];
+            const turn = Math.random() * Math.PI * 2;
+            const layers = [
+                { layer: 'outer', count: 5, length: 0.5, open: 0.12, offset: 0, lift: 0.004 },
+                { layer: 'inner', count: 5, length: 0.32, open: 0.4, offset: Math.PI / 5, lift: 0.008 },
+            ];
+            for (const { layer, count, length, open, offset, lift } of layers) {
+                for (let i = 0; i < count; i += 1) {
+                    const hinge = new THREE.Group(); // turns around the flower's centre
+                    hinge.rotation.z = turn + offset + (i / count) * Math.PI * 2;
+                    hinge.position.z = lift;
+                    const petal = new THREE.Mesh(getPetalGeometry(), flowerMaterial(category, layer));
+                    petal.scale.setScalar(size * length);
+                    hinge.add(petal);
+                    flower.add(hinge);
+                    // opening: petals start folded up and lay down to their resting angle
+                    petals.push({ petal, closed: 1.3, opened: open });
                 }
-                const r = Math.hypot(x, y);
-                target[i3] = x;
-                target[i3 + 1] = y;
-                // petals curve up slightly towards their tips, like a cup
-                target[i3 + 2] = 0.006 + (r / radius) * (r / radius) * radius * 0.25 + Math.random() * 0.004;
-                colors[i3] = tint.r;
-                colors[i3 + 1] = tint.g;
-                colors[i3 + 2] = tint.b;
-                phases[i] = Math.random() * Math.PI * 2;
             }
-            const geometry = new THREE.BufferGeometry();
-            geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(target.length), 3));
-            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-            const material = new THREE.PointsMaterial({
-                size: FLOWER_POINT_SIZE * (0.8 + size * 2), sizeAttenuation: true, vertexColors: true,
-                map: getGlowSprite(), transparent: true, opacity: 1, depthWrite: false, toneMapped: false,
-            });
-            const points = new THREE.Points(geometry, material);
-            points.name = `impression-flower-${category}-${Date.now()}`;
-            points.position.copy(spot.position);
-            points.quaternion.copy(spot.quaternion);
-            points.frustumCulled = false;
-            points.renderOrder = 4;
-            this.group.add(points);
-            const flower = { points, geometry, material, target, phases, born: performance.now() };
-            this.flowers.push(flower);
-            this.fieldFlash.copy(color);
-            this.fieldFlashStart = performance.now();
-            return points;
+            const heart = new THREE.Mesh(heartGeometry, flowerMaterial(category, 'heart'));
+            heart.scale.set(size * 0.2, size * 0.2, size * 0.1);
+            heart.position.z = 0.01;
+            flower.add(heart);
+            flower.position.copy(spot.position);
+            flower.quaternion.copy(spot.quaternion);
+            flower.scale.setScalar(0.001);
+            this.group.add(flower);
+            this.flowers.push({ flower, petals, born: performance.now(), sway: Math.random() * Math.PI * 2 });
+            return flower;
         }
         clear() {
-            for (const flower of this.flowers) {
-                this.group.remove(flower.points);
-                flower.geometry.dispose();
-                flower.material.dispose();
-            }
+            for (const { flower } of this.flowers) this.group.remove(flower);
             this.flowers = [];
         }
-        /** Blooming, breathing and the shimmer of the particle field. */
+        /** Blooming, then a very gentle sway. */
         update(now) {
             const t = now * 0.001;
-            if (this.field) {
-                const { geometry, material, base, phases } = this.field;
-                const array = geometry.getAttribute('position').array;
-                for (let i = 0; i < FIELD_PARTICLES; i += 1) {
-                    const i3 = i * 3;
-                    const phase = phases[i];
-                    array[i3] = base[i3] + Math.sin(t * 0.9 + phase) * 0.006;
-                    array[i3 + 1] = base[i3 + 1] + Math.cos(t * 0.7 + phase * 1.3) * 0.006;
-                    array[i3 + 2] = base[i3 + 2] + Math.sin(t * 0.6 + phase * 0.7) * 0.004;
+            for (const item of this.flowers) {
+                const age = Math.min((now - item.born) / FLOWER_BLOOM_MS, 1);
+                const c = 1.5; // ease-out-back: opens a little past full size, then settles
+                const grow = Math.max(0.001, 1 + (c + 1) * Math.pow(age - 1, 3) + c * Math.pow(age - 1, 2));
+                item.flower.scale.setScalar(grow);
+                const unfold = 1 - Math.pow(1 - age, 3);
+                for (const { petal, closed, opened } of item.petals) {
+                    // tilt each petal around its base: folded up while closed, almost flat when open
+                    petal.rotation.x = closed + (opened - closed) * unfold + 0.03 * Math.sin(t * 1.3 + item.sway);
                 }
-                geometry.getAttribute('position').needsUpdate = true;
-                const flashAge = (now - this.fieldFlashStart) / 1600;
-                material.color.copy(this.fieldFlash).lerp(WHITE, Math.min(Math.max(flashAge, 0), 1));
-                material.opacity = 0.3 + 0.15 * (0.5 + 0.5 * Math.sin(t * 1.6)) + (flashAge < 1 ? (1 - flashAge) * 0.45 : 0);
-            }
-            for (const flower of this.flowers) {
-                const age = Math.min((now - flower.born) / FLOWER_BLOOM_MS, 1);
-                // ease-out-back: opens a little past full size, then settles
-                const c = 1.4;
-                const open = Math.max(0, 1 + (c + 1) * Math.pow(age - 1, 3) + c * Math.pow(age - 1, 2));
-                const twist = (1 - age) * 0.9;
-                const cosT = Math.cos(twist);
-                const sinT = Math.sin(twist);
-                const array = flower.geometry.getAttribute('position').array;
-                const breathe = 1 + 0.035 * Math.sin(t * 1.4 + flower.phases[0]);
-                for (let i = 0; i < FLOWER_PARTICLES; i += 1) {
-                    const i3 = i * 3;
-                    const phase = flower.phases[i];
-                    const x = flower.target[i3] * open * breathe;
-                    const y = flower.target[i3 + 1] * open * breathe;
-                    array[i3] = x * cosT - y * sinT + Math.sin(t * 1.1 + phase) * 0.0025;
-                    array[i3 + 1] = x * sinT + y * cosT + Math.cos(t * 0.9 + phase * 1.4) * 0.0025;
-                    array[i3 + 2] = flower.target[i3 + 2] * open + (0.5 + 0.5 * Math.sin(t * 1.3 + phase)) * 0.003;
-                }
-                flower.geometry.getAttribute('position').needsUpdate = true;
-                flower.material.opacity = Math.min(1, age * 2) * (0.85 + 0.15 * (0.5 + 0.5 * Math.sin(t * 2.2 + flower.phases[0])));
             }
         }
     }
@@ -1394,7 +1299,6 @@
             this.scene.add(rimLight);
             this.persona = new PersonaModel();
             this.flowers = new FlowerField(this.persona);
-            this.persona.onLoaded = () => this.flowers.rebuildField();
             this.scene.add(this.persona.mesh);
             this.xrPanel.mesh.visible = false;
             this.scene.add(this.xrPanel.mesh);
@@ -1684,10 +1588,15 @@
             const score = transcript
                 ? classifyTranscript(transcript).score
                 : category === 'Positive' ? 1 : category === 'Negative' ? -1 : 0;
-            const size = FlowerField.randomSize();
-            const spot = this.findFreePatchSpot(region, size);
-            // Each impression blooms as a flower of glowing particles on that spot. The flowers are
-            // children of the persona, so they follow it when it is placed in front of the user in AR.
+            // Flowers never overlap: when there is no free room left for this size, try smaller
+            // flowers before settling on the least crowded spot.
+            let size = FlowerField.randomSize();
+            let spot = this.findFreePatchSpot(region, size);
+            while (spot.room !== undefined && spot.room < 0 && size > FLOWER_MIN_SIZE_WHEN_FULL) {
+                size = Math.max(FLOWER_MIN_SIZE_WHEN_FULL, size * 0.75);
+                spot = this.findFreePatchSpot(region, size);
+            }
+            // The flower is a child of the persona, so it follows it when it is placed in AR.
             const flower = this.flowers.spawn(category, spot, size);
             flower.userData.size = size;
             flower.userData.part = spot.part;
@@ -1730,11 +1639,9 @@
             const probe = new THREE.Object3D(); // stand-in patch used to test each spot
             model.add(probe);
             const spotInfo = SPOTS[region] ?? SPOTS.face;
-            // Positive when the spot is free enough. Patches are big (20–40% of the body) and wrap
-            // around it, so they may overlap a little, like bandages, but their centres keep apart
-            // so every new impression shows up in a new place.
+            // Positive when the spot is free: the new flower and every existing one keep a 1 cm gap.
             const room = (c) => this.patches.reduce(
-                (min, p) => Math.min(min, p.position.distanceTo(c.position) - 0.32 * (patchSize + p.userData.size)),
+                (min, p) => Math.min(min, p.position.distanceTo(c.position) - 0.5 * (patchSize + p.userData.size) - 0.01),
                 Infinity,
             );
             let leastCrowded = null; // fallback when the body is full: the spot with the most room
