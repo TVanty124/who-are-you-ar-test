@@ -1271,14 +1271,179 @@
         if (/\b(body|bodies|figure|build|built|shape|physique|frame|silhouette)\b/.test(text)) return 'torso';
         return 'face';
     }
-    // Meta Quest Browser exposes no working speech recognition, so it uses the laptop voice station.
-    function useLaptopVoiceStation() {
+
+    // ---------------------------------------------------------------------------
+    // Listening with the headset's own microphone (no laptop needed)
+    // ---------------------------------------------------------------------------
+    // Meta Quest Browser has no built-in speech recognition, so the headset records with its own
+    // microphone and turns speech into text itself with Whisper (asr-worker.js). Recording stops by
+    // itself after a short pause once you have spoken, or when you press the button again.
+    const SPEECH_LEVEL = 0.02; // RMS level counted as speaking
+    const END_SILENCE_MS = 1100; // pause after speech that ends the recording
+    const MAX_RECORD_MS = 9000;
+    const NO_SPEECH_MS = 6000;
+    class HeadsetVoiceController {
+        callbacks;
+        stream = null;
+        recorder = null;
+        active = false;
+        busy = false;
+        worker = null;
+        modelReady = false;
+        nextId = 1;
+        constructor(callbacks) {
+            this.callbacks = callbacks;
+            const params = new URLSearchParams(window.location.search);
+            this.model = params.get('model') === 'tiny' ? 'Xenova/whisper-tiny.en' : undefined;
+            this.worker = new Worker(new URL('asr-worker.js', document.baseURI), { type: 'module' });
+            this.worker.onmessage = (event) => this.onWorker(event.data);
+            this.worker.onerror = (event) => this.callbacks.onStatus('Error', `speech model could not start (${event.message ?? 'worker error'})`);
+            this.worker.postMessage({ type: 'load', model: this.model });
+            this.callbacks.onStatus('Ready', 'loading speech model…');
+        }
+        onWorker(message) {
+            if (message.type === 'progress') {
+                if (this.modelReady || this.active || this.busy) return;
+                const pct = Math.round((message.loaded / message.total) * 100);
+                this.callbacks.onStatus('Ready', `loading speech model ${pct}%`);
+            }
+            else if (message.type === 'ready') {
+                this.modelReady = true;
+                if (!this.active && !this.busy) this.callbacks.onStatus('Ready');
+                console.info('[voice] model ready:', message.model);
+            }
+            else if (message.type === 'warn') {
+                console.warn('[voice]', message.message);
+            }
+            else if (message.type === 'text') {
+                this.busy = false;
+                console.info(`[voice] "${message.text}" in ${message.ms} ms`);
+                if (!message.text) {
+                    this.callbacks.onStatus('Error', 'No speech heard. Press and speak again.');
+                    return;
+                }
+                this.callbacks.onTranscript(message.text);
+                const result = classifyTranscript(message.text);
+                this.callbacks.onResult(result);
+                this.callbacks.onStatus('Result', describeResult(result));
+            }
+            else if (message.type === 'error') {
+                this.busy = false;
+                this.callbacks.onStatus('Error', `speech recognition failed: ${message.message}`);
+            }
+        }
+        /** Asks for the microphone (do this before entering AR, the prompt cannot show inside it). */
+        async ensureMicrophone() {
+            if (this.stream?.active) return this.stream;
+            this.stream = await navigator.mediaDevices.getUserMedia({
+                audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            });
+            return this.stream;
+        }
+        toggle() {
+            if (this.active) this.finish();
+            else void this.start();
+        }
+        async start() {
+            if (this.active || this.busy) return;
+            let stream;
+            try {
+                stream = await this.ensureMicrophone();
+            }
+            catch (error) {
+                const blocked = error?.name === 'NotAllowedError' || error?.name === 'SecurityError';
+                this.callbacks.onStatus('Error', blocked
+                    ? 'Microphone is blocked. Leave AR, allow the microphone for this site, then try again.'
+                    : `Microphone not available (${error?.name ?? error}).`);
+                return;
+            }
+            this.active = true;
+            this.chunks = [];
+            const type = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find((t) => MediaRecorder.isTypeSupported?.(t)) ?? '';
+            this.recorder = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
+            this.recorder.ondataavailable = (e) => { if (e.data.size) this.chunks.push(e.data); };
+            this.recorder.onstop = () => void this.transcribe();
+            this.recorder.start();
+            this.callbacks.onStatus('Listening...');
+            this.watchLevel(stream);
+        }
+        /** Ends the recording by itself after a pause once something was said. */
+        watchLevel(stream) {
+            const audio = new AudioContext();
+            const analyser = audio.createAnalyser();
+            analyser.fftSize = 1024;
+            audio.createMediaStreamSource(stream).connect(analyser);
+            const data = new Float32Array(analyser.fftSize);
+            const began = performance.now();
+            let spokeAt = 0;
+            let lastLoud = 0;
+            this.heardSpeech = false;
+            const tick = () => {
+                if (!this.active) {
+                    void audio.close();
+                    return;
+                }
+                analyser.getFloatTimeDomainData(data);
+                let sum = 0;
+                for (const v of data) sum += v * v;
+                const rms = Math.sqrt(sum / data.length);
+                const now = performance.now();
+                if (rms > SPEECH_LEVEL) {
+                    lastLoud = now;
+                    if (!spokeAt) spokeAt = now;
+                    this.heardSpeech = true;
+                }
+                if ((spokeAt && now - lastLoud > END_SILENCE_MS) || now - began > MAX_RECORD_MS || (!spokeAt && now - began > NO_SPEECH_MS)) {
+                    this.finish();
+                    void audio.close();
+                    return;
+                }
+                setTimeout(tick, 50);
+            };
+            tick();
+        }
+        finish() {
+            if (!this.active) return;
+            this.active = false;
+            try {
+                this.recorder?.stop();
+            }
+            catch {
+                // already stopped
+            }
+        }
+        async transcribe() {
+            if (!this.heardSpeech) {
+                this.callbacks.onStatus('Error', 'No speech heard. Press and speak again.');
+                return;
+            }
+            this.busy = true;
+            this.callbacks.onStatus('Analysing...', this.modelReady ? undefined : 'speech model still loading');
+            try {
+                const blob = new Blob(this.chunks, { type: this.recorder?.mimeType || 'audio/webm' });
+                const context = new AudioContext({ sampleRate: 16000 });
+                const decoded = await context.decodeAudioData(await blob.arrayBuffer());
+                void context.close();
+                const audio = decoded.getChannelData(0).slice();
+                this.worker.postMessage({ type: 'transcribe', id: this.nextId++, audio, model: this.model }, [audio.buffer]);
+            }
+            catch (error) {
+                this.busy = false;
+                this.callbacks.onStatus('Error', `could not read the recording (${error?.message ?? error})`);
+            }
+        }
+    }
+
+    /**
+     * Which listener to use: 'headset' (own microphone + Whisper, the default on Meta Quest and in
+     * browsers without speech recognition), 'local' (the browser's own speech recognition, e.g.
+     * Chrome on a laptop) or 'laptop' (the ?station page on a laptop, only with ?voice=laptop).
+     */
+    function voiceMode() {
         const forced = new URLSearchParams(window.location.search).get('voice');
-        if (forced === 'laptop')
-            return true;
-        if (forced === 'local')
-            return false;
-        return /OculusBrowser|Quest/i.test(navigator.userAgent) || !isSpeechRecognitionSupported();
+        if (forced === 'laptop' || forced === 'local' || forced === 'headset')
+            return forced;
+        return /OculusBrowser|Quest/i.test(navigator.userAgent) || !isSpeechRecognitionSupported() ? 'headset' : 'local';
     }
     class App {
         scene;
@@ -1584,7 +1749,18 @@
                 },
                 onResult: (result) => this.addPatch(result.category, result.transcript),
             };
-            if (useLaptopVoiceStation()) {
+            const mode = voiceMode();
+            if (mode === 'headset') {
+                const headset = new HeadsetVoiceController(callbacks);
+                micButton.addEventListener('click', () => headset.toggle());
+                // Ask for the microphone on the first tap on the page (before entering AR),
+                // because the permission prompt cannot appear inside the AR view.
+                const askEarly = () => void headset.ensureMicrophone().catch(() => {});
+                document.addEventListener('pointerdown', askEarly, { once: true, capture: true });
+                this.headsetVoice = headset;
+                return;
+            }
+            if (mode === 'laptop') {
                 showStatus('Ready');
                 let lastOnline = null;
                 const remote = new RemoteVoiceController(callbacks, (online) => {
