@@ -517,6 +517,29 @@
         const words = result.words?.length ? ` (${result.words.join(', ')})` : '';
         return `${result.category} · score ${score}${words}`;
     }
+    /**
+     * Chrome returns a few guesses for each sentence, most likely first. A guess that contains
+     * describing or body-part words (friendly, shoes, smile...) wins over an equally likely guess
+     * without them, e.g. "nice shoes" over "nice shows".
+     */
+    function bestAlternative(result) {
+        let best = result[0];
+        let bestScore = -Infinity;
+        for (let i = 0; i < result.length; i += 1) {
+            const alt = result[i];
+            const text = alt.transcript.toLowerCase();
+            const tokens = text.match(/[a-z']+/g) ?? [];
+            const known = tokens.filter((t) => t in APPEARANCE_WORDS || wordScore(t) !== 0).length
+                + PART_WORDS.filter(([, pattern]) => pattern.test(text)).length;
+            const confidence = alt.confidence || (i === 0 ? 0.6 : 0.5 - i * 0.05);
+            const score = confidence + known * 0.08 - i * 0.02;
+            if (score > bestScore) {
+                bestScore = score;
+                best = alt;
+            }
+        }
+        return best.transcript;
+    }
     class VoiceController {
         callbacks;
         recognition = null;
@@ -552,14 +575,15 @@
             recognition.continuous = false;
             // Live words while speaking, so it is clear the microphone hears something.
             recognition.interimResults = true;
-            recognition.maxAlternatives = 1;
+            // Several guesses per sentence; the one that best fits an impression is used.
+            recognition.maxAlternatives = 5;
             recognition.onresult = (event) => {
                 let transcript = '';
                 let interim = '';
                 for (let i = event.resultIndex; i < event.results.length; i += 1) {
                     const result = event.results[i];
                     if (result.isFinal)
-                        transcript += result[0].transcript;
+                        transcript += bestAlternative(result);
                     else
                         interim += result[0].transcript;
                 }
@@ -1485,15 +1509,16 @@
     }
 
     /**
-     * Which listener to use: 'headset' (own microphone + Whisper, the default on Meta Quest and in
-     * browsers without speech recognition), 'local' (the browser's own speech recognition, e.g.
-     * Chrome on a laptop) or 'laptop' (the ?station page on a laptop, only with ?voice=laptop).
+     * Which listener to use: 'laptop' (the ?station page in Chrome on a laptop: the default on Meta
+     * Quest and in browsers without speech recognition), 'local' (the browser's own speech
+     * recognition, e.g. Chrome on a laptop) or 'headset' (the headset's own microphone + Whisper in
+     * the browser, slower; only with ?voice=headset).
      */
     function voiceMode() {
         const forced = new URLSearchParams(window.location.search).get('voice');
         if (forced === 'laptop' || forced === 'local' || forced === 'headset')
             return forced;
-        return /OculusBrowser|Quest/i.test(navigator.userAgent) || !isSpeechRecognitionSupported() ? 'headset' : 'local';
+        return /OculusBrowser|Quest/i.test(navigator.userAgent) || !isSpeechRecognitionSupported() ? 'laptop' : 'local';
     }
     class App {
         scene;
