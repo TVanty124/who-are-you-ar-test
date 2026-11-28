@@ -8,6 +8,16 @@
     const THREE = await import('three');
     const { ARButton } = await import('three/addons/webxr/ARButton.js');
     const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
+    // Fast ray casting against the persona (a BVH per mesh), so finding a spot for a flower is
+    // instant even on the headset. Without it, three.js tests every triangle of the model.
+    try {
+        const bvh = await import('three-mesh-bvh');
+        THREE.BufferGeometry.prototype.computeBoundsTree = bvh.computeBoundsTree;
+        THREE.BufferGeometry.prototype.disposeBoundsTree = bvh.disposeBoundsTree;
+        THREE.Mesh.prototype.raycast = bvh.acceleratedRaycast;
+    } catch (error) {
+        console.warn('three-mesh-bvh not available; ray casting stays slower.', error);
+    }
     const { default: Sentiment } = await import('sentiment');
     const mqttModule = await import('mqtt');
     const mqtt = mqttModule.default ?? mqttModule;
@@ -56,7 +66,7 @@
     const FLOWER_SIZE_MIN = 0.09; // flower diameter in metres (on the 1.77 m persona)
     const FLOWER_SIZE_MAX = 0.15;
     const FLOWER_MIN_SIZE_WHEN_FULL = 0.055; // when the body fills up, new flowers get smaller
-    const FLOWER_BLOOM_MS = 900;
+    const FLOWER_BLOOM_MS = 600;
     const WHITE = new THREE.Color(0xffffff);
     let petalGeometry;
     /** One petal, 1 unit long from its base (0,0) to its tip, cupped upwards towards the tip. */
@@ -245,6 +255,7 @@
                             .replace(/_\d+$/, '')
                             .replaceAll('_', '-');
                         child.userData.skin = true;
+                        child.geometry.computeBoundsTree?.();
                         // Models without named body parts get their part from the height of the hit.
                         child.userData.bodyPart = KNOWN_PARTS.includes(part) ? part : null;
                         child.castShadow = true;
@@ -1134,12 +1145,13 @@
     // also looks right when the headset's floor height is wrong or the participant is seated.
     const PERSONA_EYE_HEIGHT = 1.65; // on the 1.77 m persona
     const DEFAULT_EYE_HEIGHT = 1.6; // used only when the headset gives no pose
+    const AR_MODEL_RAISE = 0.1; // persona stands this much higher than eye-to-eye
     // The in-world panel sits above the persona, like the HTML panel sits above it on screen.
     // The panel sits close, a little below the eye line and to the left, turned to face the
     // participant, so it is easy to reach and never covers the persona.
     const AR_PANEL_DISTANCE = 0.65;
     const AR_PANEL_SIDE = -0.45;
-    const AR_PANEL_BELOW_EYE = 0.25;
+    const AR_PANEL_BELOW_EYE = 0.17;
     // A 2 mm surface-normal offset prevents z-fighting without visibly floating.
     const PART_FIT = {
         head: { size: 1, lift: 0.002 }, nose: { size: 1, lift: 0.002 }, ear: { size: 1, lift: 0.002 },
@@ -1148,6 +1160,7 @@
         thigh: { size: 1, lift: 0.002 }, calf: { size: 1, lift: 0.002 }, foot: { size: 1, lift: 0.002 },
     };
     const BODY_PARTS = Object.keys(PART_FIT);
+    const SPOT_SAMPLES = 6000; // candidate flower spots prepared per persona
     /** Body part from a point on a 1.77 m persona (for models without named parts). */
     function partFromPoint(p) {
         const x = Math.abs(p.x);
@@ -1299,6 +1312,9 @@
             this.scene.add(rimLight);
             this.persona = new PersonaModel();
             this.flowers = new FlowerField(this.persona);
+            // Free spots on the body are worked out once per model, a little each frame, so a
+            // press only has to pick one (fast, even on the headset).
+            this.persona.onLoaded = () => this.startSpotCache();
             this.scene.add(this.persona.mesh);
             this.xrPanel.mesh.visible = false;
             this.scene.add(this.xrPanel.mesh);
@@ -1628,7 +1644,113 @@
          * existing patch, so patches never overlap. When the wanted parts are full, the patch moves
          * on to the rest of the body.
          */
+        /** Starts collecting visible spots on the persona's surface (finished over the next frames). */
+        startSpotCache() {
+            const model = this.persona.mesh;
+            model.updateMatrixWorld(true);
+            const toLocal = model.matrixWorld.clone().invert();
+            const parts = this.persona.skinParts.filter((part) => part.geometry?.getAttribute('position') && part.geometry.getAttribute('normal'));
+            const todo = [];
+            const total = parts.reduce((n, part) => n + part.geometry.getAttribute('position').count, 0);
+            for (const part of parts) {
+                const count = part.geometry.getAttribute('position').count;
+                // Up to SPOT_SAMPLES vertices over the whole body, spread by each part's share.
+                const take = Math.max(8, Math.round((SPOT_SAMPLES * count) / total));
+                for (let i = 0; i < take; i += 1) todo.push({ part, index: Math.floor(Math.random() * count) });
+            }
+            this.spotCache = { todo, spots: [], ready: false, toLocal, parts, raycaster: new THREE.Raycaster() };
+        }
+        /** Checks a few candidate spots per frame: a spot counts when nothing of the body covers it. */
+        stepSpotCache(budgetMs = 3) {
+            const cache = this.spotCache;
+            if (!cache || cache.ready) return;
+            const model = this.persona.mesh;
+            const start = performance.now();
+            const toWorld = model.matrixWorld;
+            const toLocal = model.matrixWorld.clone().invert();
+            const matrix = new THREE.Matrix4();
+            const normalMatrix = new THREE.Matrix3();
+            while (cache.todo.length && performance.now() - start < budgetMs) {
+                const { part, index } = cache.todo.pop();
+                matrix.multiplyMatrices(toLocal, part.matrixWorld);
+                normalMatrix.getNormalMatrix(matrix);
+                const position = new THREE.Vector3().fromBufferAttribute(part.geometry.getAttribute('position'), index).applyMatrix4(matrix);
+                const normal = new THREE.Vector3().fromBufferAttribute(part.geometry.getAttribute('normal'), index).applyMatrix3(normalMatrix).normalize();
+                if (normal.z < 0.45) continue; // only spots that face the viewer, so flowers are seen face-on
+                // Seen from the front, the spot and the ground around it (4 cm each way) must be the
+                // first thing a ray meets and lie close in depth: the flower then sits on the body,
+                // not on an edge where half of it would hang in the air or hide behind an arm.
+                const scale = model.getWorldScale(new THREE.Vector3()).x;
+                const forward = new THREE.Vector3(0, 0, -1).transformDirection(toWorld);
+                let onBody = true;
+                for (const [dx, dy] of [[0, 0], [0.04, 0], [-0.04, 0], [0, 0.04], [0, -0.04]]) {
+                    const origin = new THREE.Vector3(position.x + dx, position.y + dy, position.z + 0.6).applyMatrix4(toWorld);
+                    cache.raycaster.set(origin, forward);
+                    cache.raycaster.firstHitOnly = true;
+                    const hit = cache.raycaster.intersectObjects(cache.parts, false)[0];
+                    const depth = hit ? 0.6 - hit.distance / scale : -Infinity; // local z of what the ray meets, relative to the spot
+                    if (!hit || Math.abs(depth) > (dx || dy ? 0.05 : 0.012)) {
+                        onBody = false;
+                        break;
+                    }
+                }
+                if (!onBody) continue;
+                const partName = part.userData.bodyPart ?? (KNOWN_PARTS.includes(part.name) ? part.name : partFromPoint(position));
+                cache.spots.push({ position: position.addScaledVector(normal, 0.002), normal, part: partName, object: part });
+            }
+            if (!cache.todo.length) cache.ready = true;
+        }
+        /** Same rules as findFreePatchSpot, using the prepared spots (no ray casting on a press). */
+        findCachedSpot(region, patchSize) {
+            const spots = this.spotCache?.spots;
+            if (!spots?.length) return null;
+            const spotInfo = SPOTS[region] ?? SPOTS.face;
+            const room = (position) => this.patches.reduce(
+                (min, p) => Math.min(min, p.position.distanceTo(position) - 0.5 * (patchSize + p.userData.size) - 0.01),
+                Infinity,
+            );
+            // Paired parts (eyes, hands, legs...): start with the side that has fewer flowers.
+            const anchors = spotInfo.anchors.map((a) => new THREE.Vector3(...a)).sort((a, b) => {
+                const near = (v) => this.patches.filter((p) => p.position.distanceTo(v) < 0.12).length;
+                return near(a) - near(b);
+            });
+            const pick = (allowed) => {
+                for (const anchor of anchors) {
+                    let best = null;
+                    for (const spot of spots) {
+                        if (allowed && !allowed.includes(spot.part)) continue;
+                        const distance = spot.position.distanceTo(anchor);
+                        if (best && distance >= best.distance) continue;
+                        const r = room(spot.position);
+                        if (r >= 0) best = { spot, distance, room: r };
+                    }
+                    if (best) return best;
+                }
+                return null;
+            };
+            let found = pick(spotInfo.parts) ?? pick(null);
+            if (!found) {
+                // Body full for this size: the spot with the most room (addPatch tries smaller first).
+                let most = null;
+                for (const spot of spots) {
+                    const r = room(spot.position);
+                    if (!most || r > most.room) most = { spot, room: r, distance: 0 };
+                }
+                found = most;
+            }
+            const { spot } = found;
+            const probe = new THREE.Object3D();
+            probe.position.copy(spot.position);
+            probe.lookAt(spot.position.clone().add(spot.normal));
+            probe.rotateZ(Math.random() * Math.PI * 2);
+            return {
+                part: spot.part, object: spot.object, normal: spot.normal, position: spot.position.clone(),
+                quaternion: probe.quaternion.clone(), distance: found.distance, room: found.room,
+            };
+        }
         findFreePatchSpot(region, patchSize) {
+            const cached = this.spotCache?.ready ? this.findCachedSpot(region, patchSize) : null;
+            if (cached) return cached;
             const model = this.persona.mesh;
             model.updateMatrixWorld(true);
             const toLocal = model.matrixWorld.clone().invert();
@@ -1779,7 +1901,7 @@
         // persona straight ahead with its eyes level with the participant's, the panel close and
         // just below the eye line, tilted to face them.
         placePersonaInAR(eyeY) {
-            this.arBaseY = eyeY - PERSONA_EYE_HEIGHT * AR_MODEL_SCALE;
+            this.arBaseY = eyeY - PERSONA_EYE_HEIGHT * AR_MODEL_SCALE + AR_MODEL_RAISE;
             this.persona.mesh.position.set(0, this.arBaseY + this.modelYOffset, -this.modelDistance);
             this.persona.mesh.rotation.set(0, 0, 0);
             this.persona.mesh.scale.setScalar(AR_MODEL_SCALE);
@@ -1837,6 +1959,7 @@
                     }
                 }
                 const now = performance.now();
+                this.stepSpotCache(this.renderer.xr.isPresenting ? 2 : 4);
                 this.flowers.update(now);
                 if (this.renderer.xr.isPresenting) {
                     this.updateXRInput();
