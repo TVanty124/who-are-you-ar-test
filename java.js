@@ -1518,7 +1518,7 @@
         const forced = new URLSearchParams(window.location.search).get('voice');
         if (forced === 'laptop' || forced === 'local' || forced === 'headset')
             return forced;
-        return /OculusBrowser|Quest/i.test(navigator.userAgent) || !isSpeechRecognitionSupported() ? 'laptop' : 'local';
+        return /OculusBrowser|Quest/i.test(navigator.userAgent) || !isSpeechRecognitionSupported() ? 'headset' : 'local';
     }
     class App {
         scene;
