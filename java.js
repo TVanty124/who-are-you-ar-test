@@ -195,7 +195,8 @@
     const CARD_MIN_SCALE_WHEN_FULL = 0.55; // when the body fills up, new cards get smaller
     function cardText(category, transcript) {
         const t = transcript.trim();
-        return t ? t.charAt(0).toUpperCase() + t.slice(1) : `(${category.toLowerCase()} impression)`;
+        // no words (a button was pressed): the button's own word
+        return t ? t.charAt(0).toUpperCase() + t.slice(1) : ({ Negative: 'Distant', Neutral: 'Calm', Positive: 'Friendly' }[category] ?? category);
     }
     let measureCanvas;
     /** Card size in metres (width, height) for this text at this scale. */
