@@ -178,6 +178,196 @@
     }
 
     // ---------------------------------------------------------------------------
+    // Impression comment cards
+    // ---------------------------------------------------------------------------
+    // Each impression appears on the body as a small comment card, like a comment under a video:
+    // grey default avatar, a numbered username (1, 2, 3...), how long ago, and the words that were
+    // said. A thin stripe on the left shows the impression colour. Cards always turn to face the
+    // viewer, pop in, and stay; earlier comments remain visible.
+    const CARD_WIDTH_M = 0.3; // card width in metres (on the 1.77 m persona)
+    const CARD_SPACING_M = 0.2; // how far apart cards are placed on the body
+    const CARD_SPACING_WHEN_FULL_M = 0.1;
+    const CARD_POP_MS = 450;
+    const CARD_PX_W = 480;
+    const CARD_FONT = '"Roboto", "Segoe UI", Arial, sans-serif';
+    function timeAgo(ms) {
+        const s = Math.floor(ms / 1000);
+        if (s < 45) return 'just now';
+        const m = Math.round(s / 60);
+        if (m < 60) return m === 1 ? '1 minute ago' : `${m} minutes ago`;
+        const h = Math.round(m / 60);
+        if (h < 24) return h === 1 ? '1 hour ago' : `${h} hours ago`;
+        const d = Math.round(h / 24);
+        return d === 1 ? '1 day ago' : `${d} days ago`;
+    }
+    function wrapLines(ctx, text, maxWidth, maxLines) {
+        const words = text.split(/\s+/).filter(Boolean);
+        const lines = [];
+        let line = '';
+        for (const word of words) {
+            const test = line ? `${line} ${word}` : word;
+            if (ctx.measureText(test).width <= maxWidth || !line) line = test;
+            else {
+                lines.push(line);
+                line = word;
+            }
+        }
+        if (line) lines.push(line);
+        if (lines.length > maxLines) {
+            lines.length = maxLines;
+            let last = lines[maxLines - 1];
+            while (last && ctx.measureText(`${last}…`).width > maxWidth) last = last.slice(0, -1);
+            lines[maxLines - 1] = `${last.trimEnd()}…`;
+        }
+        return lines;
+    }
+    function drawRoundRect(ctx, x, y, w, h, r) {
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.arcTo(x + w, y, x + w, y + h, r);
+        ctx.arcTo(x + w, y + h, x, y + h, r);
+        ctx.arcTo(x, y + h, x, y, r);
+        ctx.arcTo(x, y, x + w, y, r);
+        ctx.closePath();
+    }
+    /** Draws one comment card; returns its height in pixels. */
+    function drawCommentCard(canvas, { name, text, born, color }) {
+        const ctx = canvas.getContext('2d');
+        const W = CARD_PX_W;
+        const pad = 22;
+        const avatar = 70;
+        const textX = pad + avatar + 22;
+        const textW = W - textX - pad;
+        ctx.font = `400 38px ${CARD_FONT}`;
+        const lines = wrapLines(ctx, text, textW, 3);
+        const H = Math.max(pad * 2 + avatar + 8, pad + 34 + 12 + lines.length * 46 + pad);
+        if (canvas.height !== H) canvas.height = H;
+        ctx.clearRect(0, 0, W, H);
+        // card with a soft shadow
+        ctx.save();
+        ctx.shadowColor = 'rgba(0,0,0,0.22)';
+        ctx.shadowBlur = 10;
+        ctx.shadowOffsetY = 3;
+        drawRoundRect(ctx, 6, 4, W - 12, H - 12, 14);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.restore();
+        // impression colour stripe
+        ctx.save();
+        drawRoundRect(ctx, 6, 4, W - 12, H - 12, 14);
+        ctx.clip();
+        ctx.fillStyle = color;
+        ctx.fillRect(6, 4, 12, H - 12);
+        ctx.restore();
+        // default avatar: blue-grey circle with a light head and shoulders
+        const cx = pad + 6 + avatar / 2;
+        const cy = pad + avatar / 2;
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(cx, cy, avatar / 2, 0, Math.PI * 2);
+        ctx.fillStyle = '#5f87ad';
+        ctx.fill();
+        ctx.clip();
+        ctx.fillStyle = '#e6edf3';
+        ctx.beginPath();
+        ctx.arc(cx, cy - avatar * 0.1, avatar * 0.19, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.ellipse(cx, cy + avatar * 0.42, avatar * 0.33, avatar * 0.28, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        // username + time
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillStyle = '#202020';
+        ctx.font = `600 34px ${CARD_FONT}`;
+        ctx.fillText(name, textX, pad + 32);
+        const nameW = ctx.measureText(name).width;
+        ctx.fillStyle = '#7a7a7a';
+        ctx.font = `400 28px ${CARD_FONT}`;
+        ctx.fillText(timeAgo(Date.now() - born), textX + nameW + 18, pad + 32);
+        // comment
+        ctx.fillStyle = '#202020';
+        ctx.font = `400 38px ${CARD_FONT}`;
+        lines.forEach((line, i) => ctx.fillText(line, textX, pad + 32 + 48 + i * 46));
+        return H;
+    }
+    class CommentField {
+        group = new THREE.Group();
+        cards = [];
+        count = 0;
+        lastRedraw = 0;
+        constructor(persona) {
+            this.persona = persona;
+            this.group.name = 'impression-comments';
+            persona.mesh.add(this.group);
+        }
+        /** Adds a comment card at a spot on the body (position + orientation facing out). */
+        spawn(category, spot, transcript) {
+            this.count += 1;
+            const text = transcript.trim()
+                ? transcript.trim().charAt(0).toUpperCase() + transcript.trim().slice(1)
+                : `(${category.toLowerCase()} impression)`;
+            const canvas = document.createElement('canvas');
+            canvas.width = CARD_PX_W;
+            canvas.height = 200;
+            const info = { name: String(this.count), text, born: Date.now(), color: CATEGORY_COLORS[category] };
+            const pxH = drawCommentCard(canvas, info);
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.colorSpace = THREE.SRGBColorSpace;
+            texture.anisotropy = 4;
+            const material = new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthWrite: false, depthTest: false, toneMapped: false, side: THREE.DoubleSide });
+            const geometry = new THREE.PlaneGeometry(1, 1);
+            const card = new THREE.Mesh(geometry, material);
+            card.name = `impression-comment-${this.count}`;
+            card.renderOrder = 10 + this.count; // newer comments on top
+            const holder = new THREE.Group();
+            // a little out from the body, so the card floats just in front of it
+            const out = new THREE.Vector3(0, 0, 1).applyQuaternion(spot.quaternion);
+            holder.position.copy(spot.position).addScaledVector(out, 0.03);
+            holder.add(card);
+            holder.scale.setScalar(0.001);
+            this.group.add(holder);
+            const item = { holder, card, canvas, texture, info, born: performance.now() };
+            this.setSize(item, pxH);
+            this.cards.push(item);
+            return holder;
+        }
+        setSize(item, pxH) {
+            item.card.scale.set(CARD_WIDTH_M, CARD_WIDTH_M * (pxH / CARD_PX_W), 1);
+        }
+        clear() {
+            for (const { holder, texture, card } of this.cards) {
+                this.group.remove(holder);
+                texture.dispose();
+                card.material.dispose();
+                card.geometry.dispose();
+            }
+            this.cards = [];
+            this.count = 0;
+        }
+        /** Pop in, face the viewer, keep "x minutes ago" up to date. */
+        update(now, camera) {
+            const target = new THREE.Vector3();
+            camera.getWorldPosition(target);
+            const parentScale = new THREE.Vector3();
+            this.group.getWorldScale(parentScale);
+            const redraw = now - this.lastRedraw > 20000;
+            if (redraw) this.lastRedraw = now;
+            for (const item of this.cards) {
+                const age = Math.min((now - item.born) / CARD_POP_MS, 1);
+                const c = 1.4; // ease-out-back
+                const grow = Math.max(0.001, 1 + (c + 1) * Math.pow(age - 1, 3) + c * Math.pow(age - 1, 2));
+                item.holder.scale.setScalar(grow / (parentScale.x || 1));
+                item.holder.lookAt(target);
+                if (redraw) {
+                    this.setSize(item, drawCommentCard(item.canvas, item.info));
+                    item.texture.needsUpdate = true;
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------
     // Persona model
     // ---------------------------------------------------------------------------
     // Two personas: same body, different pose. Both live in one file as the nodes
@@ -1563,7 +1753,7 @@
             rimLight.position.set(-4, 5, -6);
             this.scene.add(rimLight);
             this.persona = new PersonaModel();
-            this.flowers = new FlowerField(this.persona);
+            this.flowers = new CommentField(this.persona);
             // Free spots on the body are worked out once per model, a little each frame, so a
             // press only has to pick one (fast, even on the headset).
             this.persona.onLoaded = () => this.startSpotCache();
@@ -1874,14 +2064,14 @@
                 : category === 'Positive' ? 1 : category === 'Negative' ? -1 : 0;
             // Flowers never overlap: when there is no free room left for this size, try smaller
             // flowers before settling on the least crowded spot.
-            let size = FlowerField.randomSize();
+            let size = CARD_SPACING_M;
             let spot = this.findFreePatchSpot(region, size);
-            while (spot.room !== undefined && spot.room < 0 && size > FLOWER_MIN_SIZE_WHEN_FULL) {
-                size = Math.max(FLOWER_MIN_SIZE_WHEN_FULL, size * 0.75);
+            while (spot.room !== undefined && spot.room < 0 && size > CARD_SPACING_WHEN_FULL_M) {
+                size = Math.max(CARD_SPACING_WHEN_FULL_M, size * 0.75);
                 spot = this.findFreePatchSpot(region, size);
             }
             // The flower is a child of the persona, so it follows it when it is placed in AR.
-            const flower = this.flowers.spawn(category, spot, size);
+            const flower = this.flowers.spawn(category, spot, transcript);
             flower.userData.size = size;
             flower.userData.part = spot.part;
             flower.userData.region = region;
@@ -2228,7 +2418,7 @@
                 }
                 const now = performance.now();
                 this.stepSpotCache(this.renderer.xr.isPresenting ? 2 : 4);
-                this.flowers.update(now);
+                this.flowers.update(now, this.camera);
                 if (this.renderer.xr.isPresenting) {
                     this.updateXRInput();
                     this.xrPanel.update(now);
