@@ -1278,6 +1278,10 @@
     // Meta Quest Browser has no built-in speech recognition, so the headset records with its own
     // microphone and turns speech into text itself with Whisper (asr-worker.js). Recording stops by
     // itself after a short pause once you have spoken, or when you press the button again.
+    // Online speech-to-text (Groq Whisper large, through our own Cloudflare Worker that keeps the
+    // key secret). Fast and accurate; when it is empty or fails, the headset's own model is used.
+    // Can also be set for a test with ?stt=https://....workers.dev
+    const CLOUD_STT_URL = '';
     const SPEECH_LEVEL = 0.02; // RMS level counted as speaking
     const END_SILENCE_MS = 750; // pause after speech that ends the recording
     const MAX_RECORD_MS = 9000;
@@ -1296,11 +1300,60 @@
             const params = new URLSearchParams(window.location.search);
             // 'tiny' (default, fastest) or 'base' (?model=base: more accurate, about twice as slow).
             this.model = params.get('model') === 'base' ? 'base' : 'tiny';
+            this.cloudUrl = params.get('stt') || CLOUD_STT_URL;
+            if (this.cloudUrl) {
+                // Online recognition: nothing to download; the headset model only starts if needed.
+                this.callbacks.onStatus('Ready');
+            }
+            else {
+                this.startLocalModel();
+            }
+        }
+        startLocalModel() {
+            if (this.worker) return;
             this.worker = new Worker(new URL('asr-worker.js?v=2', document.baseURI), { type: 'module' });
             this.worker.onmessage = (event) => this.onWorker(event.data);
             this.worker.onerror = (event) => this.callbacks.onStatus('Error', `speech model could not start (${event.message ?? 'worker error'})`);
             this.worker.postMessage({ type: 'load', model: this.model });
-            this.callbacks.onStatus('Ready', 'loading speech model…');
+            if (!this.active && !this.busy) this.callbacks.onStatus('Ready', 'loading speech model…');
+        }
+        /** Text recognised from a recording: shows it and adds the flower. */
+        handleText(text, ms, where) {
+            this.busy = false;
+            console.info(`[voice] "${text}" in ${ms} ms (${where})`);
+            if (!text) {
+                this.callbacks.onStatus('Error', 'No speech heard. Press and speak again.');
+                return;
+            }
+            this.callbacks.onTranscript(text);
+            const result = classifyTranscript(text);
+            this.callbacks.onResult(result);
+            this.callbacks.onStatus('Result', describeResult(result));
+        }
+        async transcribeOnline(blob) {
+            const started = performance.now();
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 8000);
+            try {
+                const response = await fetch(this.cloudUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': blob.type || 'audio/webm' },
+                    body: blob,
+                    signal: controller.signal,
+                });
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                const data = await response.json();
+                const text = String(data.text ?? '').replace(/\[[^\]]*\]|\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+                this.handleText(text, Math.round(performance.now() - started), 'online');
+                return true;
+            }
+            catch (error) {
+                console.warn('[voice] online recognition failed, using the headset model', error);
+                return false;
+            }
+            finally {
+                clearTimeout(timer);
+            }
         }
         onWorker(message) {
             if (message.type === 'progress') {
@@ -1317,16 +1370,7 @@
                 console.warn('[voice]', message.message);
             }
             else if (message.type === 'text') {
-                this.busy = false;
-                console.info(`[voice] "${message.text}" in ${message.ms} ms`);
-                if (!message.text) {
-                    this.callbacks.onStatus('Error', 'No speech heard. Press and speak again.');
-                    return;
-                }
-                this.callbacks.onTranscript(message.text);
-                const result = classifyTranscript(message.text);
-                this.callbacks.onResult(result);
-                this.callbacks.onStatus('Result', describeResult(result));
+                this.handleText(message.text, message.ms, 'headset');
             }
             else if (message.type === 'error') {
                 this.busy = false;
@@ -1419,9 +1463,14 @@
                 return;
             }
             this.busy = true;
+            const blob = new Blob(this.chunks, { type: this.recorder?.mimeType || 'audio/webm' });
+            if (this.cloudUrl) {
+                this.callbacks.onStatus('Analysing...');
+                if (await this.transcribeOnline(blob)) return;
+                this.startLocalModel();
+            }
             this.callbacks.onStatus('Analysing...', this.modelReady ? undefined : 'speech model still loading');
             try {
-                const blob = new Blob(this.chunks, { type: this.recorder?.mimeType || 'audio/webm' });
                 const context = new AudioContext({ sampleRate: 16000 });
                 const decoded = await context.decodeAudioData(await blob.arrayBuffer());
                 void context.close();
