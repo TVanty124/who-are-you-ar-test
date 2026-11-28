@@ -188,8 +188,23 @@
     // (DecalGeometry), kept upright. Cards pop in and stay; earlier comments remain visible.
     const CARD_WIDTH_M = 0.22; // card width in metres (on the 1.77 m persona)
     const CARD_DEPTH_M = 0.08; // how deep the sticker wraps around curves
-    const CARD_SPACING_M = 0.15; // how far apart cards are placed on the body
-    const CARD_SPACING_WHEN_FULL_M = 0.08;
+    // Cards may only touch at a corner: seen from the front, two cards may overlap by at most
+    // this share of their width AND this share of their height, so the words stay readable.
+    const CARD_OVERLAP_X = 0.12;
+    const CARD_OVERLAP_Y = 0.15;
+    const CARD_MIN_SCALE_WHEN_FULL = 0.55; // when the body fills up, new cards get smaller
+    function cardText(category, transcript) {
+        const t = transcript.trim();
+        return t ? t.charAt(0).toUpperCase() + t.slice(1) : `(${category.toLowerCase()} impression)`;
+    }
+    let measureCanvas;
+    /** Card size in metres (width, height) for this text at this scale. */
+    function cardSize(category, transcript, scale = 1) {
+        measureCanvas ??= Object.assign(document.createElement('canvas'), { width: CARD_PX_W, height: 200 });
+        const pxH = drawCommentCard(measureCanvas, { name: '00', text: cardText(category, transcript), born: Date.now(), category });
+        const w = CARD_WIDTH_M * scale;
+        return { w, h: w * (pxH / CARD_PX_W) };
+    }
     const CARD_POP_MS = 450;
     const CARD_PX_W = 480;
     const CARD_FONT = '"Roboto", "Segoe UI", Arial, sans-serif';
@@ -292,6 +307,61 @@
         lines.forEach((line, i) => ctx.fillText(line, textX, pad + 32 + 48 + i * 46));
         return H;
     }
+    /** Keeps only the triangles that face the same way as the card (drops wrapped-around backs). */
+    function keepFrontFaces(geometry, normal) {
+        const pos = geometry.getAttribute('position');
+        const uv = geometry.getAttribute('uv');
+        const keepPos = [];
+        const keepUv = [];
+        const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), n = new THREE.Vector3();
+        for (let i = 0; i < pos.count; i += 3) {
+            a.fromBufferAttribute(pos, i);
+            b.fromBufferAttribute(pos, i + 1);
+            c.fromBufferAttribute(pos, i + 2);
+            n.subVectors(c, b).cross(a.clone().sub(b)).normalize();
+            if (n.dot(normal) < 0.15) continue;
+            for (let k = 0; k < 3; k += 1) {
+                keepPos.push(pos.getX(i + k), pos.getY(i + k), pos.getZ(i + k));
+                keepUv.push(uv.getX(i + k), uv.getY(i + k));
+            }
+        }
+        geometry.dispose();
+        if (!keepPos.length) return null;
+        const result = new THREE.BufferGeometry();
+        result.setAttribute('position', new THREE.Float32BufferAttribute(keepPos, 3));
+        result.setAttribute('uv', new THREE.Float32BufferAttribute(keepUv, 2));
+        return result;
+    }
+    /** How far the card bends in and out (metres): big on chin/neck/folds, where text would warp. */
+    function depthRange(geometry, normal) {
+        const pos = geometry.getAttribute('position');
+        const v = new THREE.Vector3();
+        let min = Infinity;
+        let max = -Infinity;
+        for (let i = 0; i < pos.count; i += 1) {
+            const d = v.fromBufferAttribute(pos, i).dot(normal);
+            min = Math.min(min, d);
+            max = Math.max(max, d);
+        }
+        return max - min;
+    }
+    /** Share of the card (0..1) that lands on the body, measured on the card's own picture. */
+    function uvCoverage(geometry) {
+        const uv = geometry.getAttribute('uv');
+        let area = 0;
+        for (let i = 0; i < uv.count; i += 3) {
+            const x0 = uv.getX(i), y0 = uv.getY(i);
+            area += Math.abs((uv.getX(i + 1) - x0) * (uv.getY(i + 2) - y0) - (uv.getX(i + 2) - x0) * (uv.getY(i + 1) - y0)) / 2;
+        }
+        // every edge of the card must be reached too (no strip cut off at a side)
+        let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+        for (let i = 0; i < uv.count; i += 1) {
+            minU = Math.min(minU, uv.getX(i)); maxU = Math.max(maxU, uv.getX(i));
+            minV = Math.min(minV, uv.getY(i)); maxV = Math.max(maxV, uv.getY(i));
+        }
+        if (minU > 0.01 || maxU < 0.99 || minV > 0.01 || maxV < 0.99) return 0;
+        return area;
+    }
     class CommentField {
         group = new THREE.Group();
         cards = [];
@@ -303,11 +373,9 @@
             persona.mesh.add(this.group);
         }
         /** Sticks a comment card onto the body at a spot (position + outward normal). */
-        spawn(category, spot, transcript) {
+        spawn(category, spot, transcript, scale = 1) {
             this.count += 1;
-            const text = transcript.trim()
-                ? transcript.trim().charAt(0).toUpperCase() + transcript.trim().slice(1)
-                : `(${category.toLowerCase()} impression)`;
+            const text = cardText(category, transcript);
             const canvas = document.createElement('canvas');
             canvas.width = CARD_PX_W;
             canvas.height = 200;
@@ -321,13 +389,13 @@
                 transparent: true,
                 toneMapped: false,
                 depthWrite: false,
-                polygonOffset: true,
-                polygonOffsetFactor: -4,
-                polygonOffsetUnits: -4 - Math.min(this.count, 200), // newer cards on top of older ones
+                // Drawn on top of the body, so no part of the card (chin, crossed arm...) hides it;
+                // newer cards on top of older ones (renderOrder). Hidden when seen from behind.
+                depthTest: false,
             });
             // narrower stickers on thin parts (arms, legs, neck), so they do not hang off the edge
             const thin = ['upper-arm', 'forearm', 'hand', 'calf', 'foot', 'neck', 'nose', 'ear'].includes(spot.part);
-            const width = thin ? CARD_WIDTH_M * 0.7 : CARD_WIDTH_M;
+            const width = CARD_WIDTH_M * scale * (thin ? 0.7 : 1);
             const height = width * (pxH / CARD_PX_W);
             // Upright on the body: the card's face follows the surface normal, its top points up.
             const normal = (spot.normal ?? new THREE.Vector3(0, 0, 1).applyQuaternion(spot.quaternion)).clone().normalize();
@@ -349,11 +417,17 @@
                     new THREE.Euler().setFromQuaternion(worldQuaternion),
                     new THREE.Vector3(width * worldScale, height * worldScale, CARD_DEPTH_M * worldScale),
                 );
-                if (!geometry.getAttribute('position')?.count) geometry = null;
-                else {
+                if (geometry.getAttribute('position')?.count) {
                     // DecalGeometry is in world space; the card is a child of the persona.
                     geometry.applyMatrix4(model.matrixWorld.clone().invert());
                     geometry.translate(-spot.position.x, -spot.position.y, -spot.position.z);
+                    geometry = keepFrontFaces(geometry, normal);
+                }
+                // The card must show in full: if the body under it has gaps or turns away (neck
+                // under the chin, between arm and body...), use a flat card instead.
+                if (geometry && (uvCoverage(geometry) < 0.97 || depthRange(geometry, normal) > 0.03)) {
+                    geometry.dispose();
+                    geometry = null;
                 }
             }
             const holder = new THREE.Group();
@@ -361,10 +435,14 @@
             let card;
             if (geometry) card = new THREE.Mesh(geometry, material);
             else {
-                // no surface to stick to: a flat card just in front of the spot
+                // no even surface to stick to: a flat card laid on the spot, just above the skin
+                // (turned a little towards the front, so it is never seen edge-on)
+                const face = normal.clone().add(new THREE.Vector3(0, 0, 0.8)).normalize();
+                const side = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), face).normalize();
+                const top = new THREE.Vector3().crossVectors(face, side);
                 card = new THREE.Mesh(new THREE.PlaneGeometry(width, height), material);
-                card.quaternion.copy(localQuaternion);
-                card.position.addScaledVector(normal, 0.01);
+                card.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(side, top, face));
+                card.position.addScaledVector(normal, 0.012);
             }
             card.name = `impression-comment-${this.count}`;
             card.renderOrder = 10 + this.count;
@@ -372,6 +450,9 @@
             holder.scale.setScalar(0.001);
             this.group.add(holder);
             this.cards.push({ holder, card, canvas, texture, info, born: performance.now() });
+            holder.userData.normal = normal;
+            holder.userData.w = width;
+            holder.userData.h = height;
             return holder;
         }
         clear() {
@@ -384,8 +465,12 @@
             this.cards = [];
             this.count = 0;
         }
-        /** Pop in, keep "x minutes ago" up to date. */
-        update(now) {
+        /** Pop in, show only from the front side, keep "x minutes ago" up to date. */
+        update(now, camera) {
+            const eye = camera.getWorldPosition(new THREE.Vector3());
+            const modelQuaternion = this.group.getWorldQuaternion(new THREE.Quaternion());
+            const world = new THREE.Vector3();
+            const out = new THREE.Vector3();
             const redraw = now - this.lastRedraw > 20000;
             if (redraw) this.lastRedraw = now;
             for (const item of this.cards) {
@@ -393,6 +478,10 @@
                 const c = 1.4; // ease-out-back
                 const grow = Math.max(0.001, 1 + (c + 1) * Math.pow(age - 1, 3) + c * Math.pow(age - 1, 2));
                 item.holder.scale.setScalar(grow);
+                item.holder.getWorldPosition(world);
+                out.copy(item.holder.userData.normal).applyQuaternion(modelQuaternion);
+                item.holder.visible = out.dot(eye.sub(world)) > 0;
+                camera.getWorldPosition(eye);
                 if (redraw) {
                     drawCommentCard(item.canvas, item.info); // same text, only the time changes
                     item.texture.needsUpdate = true;
@@ -2096,17 +2185,19 @@
             const score = transcript
                 ? classifyTranscript(transcript).score
                 : category === 'Positive' ? 1 : category === 'Negative' ? -1 : 0;
-            // Flowers never overlap: when there is no free room left for this size, try smaller
-            // flowers before settling on the least crowded spot.
-            let size = CARD_SPACING_M;
+            // Cards never cover each other's words: when there is no free room left for this
+            // size, try smaller cards before settling on the least crowded spot.
+            let scale = 1;
+            let size = cardSize(category, transcript, scale);
             let spot = this.findFreePatchSpot(region, size);
-            while (spot.room !== undefined && spot.room < 0 && size > CARD_SPACING_WHEN_FULL_M) {
-                size = Math.max(CARD_SPACING_WHEN_FULL_M, size * 0.75);
+            while (spot.room !== undefined && spot.room < 0 && scale > CARD_MIN_SCALE_WHEN_FULL) {
+                scale = Math.max(CARD_MIN_SCALE_WHEN_FULL, scale * 0.8);
+                size = cardSize(category, transcript, scale);
                 spot = this.findFreePatchSpot(region, size);
             }
-            // The flower is a child of the persona, so it follows it when it is placed in AR.
-            const flower = this.flowers.spawn(category, spot, transcript);
-            flower.userData.size = size;
+            // The card is a child of the persona, so it follows it when it is placed in AR.
+            const flower = this.flowers.spawn(category, spot, transcript, scale);
+            flower.userData.size = Math.max(flower.userData.w, flower.userData.h);
             flower.userData.part = spot.part;
             flower.userData.region = region;
             this.patches.push(flower);
@@ -2197,10 +2288,7 @@
             const spots = this.spotCache?.spots;
             if (!spots?.length) return null;
             const spotInfo = SPOTS[region] ?? SPOTS.face;
-            const room = (position) => this.patches.reduce(
-                (min, p) => Math.min(min, p.position.distanceTo(position) - 0.5 * (patchSize + p.userData.size) - 0.01),
-                Infinity,
-            );
+            const room = (position) => this.cardRoom(position, patchSize);
             // Paired parts (eyes, hands, legs...): start with the side that has fewer flowers.
             const anchors = spotInfo.anchors.map((a) => new THREE.Vector3(...a)).sort((a, b) => {
                 const near = (v) => this.patches.filter((p) => p.position.distanceTo(v) < 0.12).length;
@@ -2240,6 +2328,22 @@
                 quaternion: probe.quaternion.clone(), distance: found.distance, room: found.room,
             };
         }
+        /**
+         * How much room a card of this size ({w, h} in metres) has at this position, seen from the
+         * front: > 0 means it only touches other cards at a corner at most; < 0 means it would
+         * cover part of another card's words.
+         */
+        cardRoom(position, size) {
+            let min = Infinity;
+            for (const p of this.patches) {
+                const w = p.userData.w ?? p.userData.size ?? 0.1;
+                const h = p.userData.h ?? p.userData.size ?? 0.1;
+                const gapX = Math.abs(p.position.x - position.x) - 0.5 * (w + size.w) * (1 - CARD_OVERLAP_X);
+                const gapY = Math.abs(p.position.y - position.y) - 0.5 * (h + size.h) * (1 - CARD_OVERLAP_Y);
+                min = Math.min(min, Math.max(gapX, gapY)); // apart in either direction is enough
+            }
+            return min;
+        }
         findFreePatchSpot(region, patchSize) {
             const cached = this.spotCache?.ready ? this.findCachedSpot(region, patchSize) : null;
             if (cached) return cached;
@@ -2254,10 +2358,7 @@
             model.add(probe);
             const spotInfo = SPOTS[region] ?? SPOTS.face;
             // Positive when the spot is free: the new flower and every existing one keep a 1 cm gap.
-            const room = (c) => this.patches.reduce(
-                (min, p) => Math.min(min, p.position.distanceTo(c.position) - 0.5 * (patchSize + p.userData.size) - 0.01),
-                Infinity,
-            );
+            const room = (c) => this.cardRoom(c.position, patchSize);
             let leastCrowded = null; // fallback when the body is full: the spot with the most room
             // Look at points around the anchor from the front (or the outer side for parts on the
             // left/right), and keep spots on the allowed parts that are clear and free.
@@ -2285,7 +2386,7 @@
                     probe.quaternion.identity();
                     probe.lookAt(position.clone().add(normal));
                     probe.rotateZ((Math.random() - 0.5) * Math.PI / 2);
-                    probe.scale.setScalar(patchSize);
+                    probe.scale.setScalar(patchSize.w);
                     if (!this.isPatchSpotClear(probe, allParts, raycaster)) continue;
                     const candidate = {
                         part,
@@ -2452,7 +2553,7 @@
                 }
                 const now = performance.now();
                 this.stepSpotCache(this.renderer.xr.isPresenting ? 2 : 4);
-                this.flowers.update(now);
+                this.flowers.update(now, this.camera);
                 if (this.renderer.xr.isPresenting) {
                     this.updateXRInput();
                     this.xrPanel.update(now);
