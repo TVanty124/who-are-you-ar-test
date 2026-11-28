@@ -147,6 +147,11 @@ button:focus-visible {
   min-width: 150px;
 }
 
+#btn-new-person {
+  background: #6d3bd4;
+  min-width: 150px;
+}
+
 #btn-voice {
   display: inline-flex;
   align-items: center;

@@ -7,7 +7,6 @@
 (async () => {
     const THREE = await import('three');
     const { ARButton } = await import('three/addons/webxr/ARButton.js');
-    const { DecalGeometry } = await import('three/addons/geometries/DecalGeometry.js');
     const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
     const { default: Sentiment } = await import('sentiment');
     const mqttModule = await import('mqtt');
@@ -45,66 +44,221 @@
         Neutral: '#FFFFFF',
         Positive: '#E88AB8',
     };
-    // Browser mannequin height, used as the shared model-relative reference dimension.
-    // Patch primary dimensions are generated from 20–40% of 1.77 m = 0.354–0.708 m.
+    // Persona height; every model is scaled to it.
     const MODEL_REFERENCE_DIMENSION = 1.77;
-    const PATCH_SIZE_MIN = MODEL_REFERENCE_DIMENSION * 0.20;
-    const PATCH_SIZE_MAX = MODEL_REFERENCE_DIMENSION * 0.40;
-    class PatchGenerator {
-        static count = 0;
-        // One flat 2D shape per impression, laid against the body and oriented to its surface
-        // normal: Positive = filled pink circle, Negative = navy rectangle, Neutral = white square.
-        static fallbackGeometryFor(category) {
-            if (category === 'Positive') return new THREE.CircleGeometry(0.5, 48); // unit-diameter filled circle
-            if (category === 'Neutral') return new THREE.PlaneGeometry(1, 1); // unit square
-            return new THREE.PlaneGeometry(1, 0.6); // unit-width rectangle
+    // ---------------------------------------------------------------------------
+    // Impression flowers (glowing particle flowers that bloom on the persona)
+    // ---------------------------------------------------------------------------
+    // Each impression becomes a small flower made of soft glowing particles, in the colour of the
+    // impression, that opens up on the body and keeps gently breathing. A faint field of white
+    // particles shimmers over the whole persona and flashes the colour of each new impression.
+    // Every impression adds a new flower, so all earlier contributions stay visible.
+    const FLOWER_PARTICLES = 240;
+    const FLOWER_POINT_SIZE = 0.014;
+    const FLOWER_SIZE_MIN = 0.16; // flower diameter in metres (on the 1.77 m persona)
+    const FLOWER_SIZE_MAX = 0.28;
+    const FLOWER_BLOOM_MS = 1100;
+    const FIELD_PARTICLES = 260;
+    const WHITE = new THREE.Color(0xffffff);
+    let glowSprite;
+    function getGlowSprite() {
+        if (glowSprite) return glowSprite;
+        const size = 64;
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        const gradient = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+        gradient.addColorStop(0, 'rgba(255, 255, 255, 1)');
+        gradient.addColorStop(0.35, 'rgba(255, 255, 255, 0.9)');
+        gradient.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        ctx.fillStyle = gradient;
+        ctx.fillRect(0, 0, size, size);
+        glowSprite = new THREE.CanvasTexture(canvas);
+        glowSprite.colorSpace = THREE.SRGBColorSpace;
+        return glowSprite;
+    }
+    /** Category colour, lifted a little so dark colours (navy) still glow. */
+    function glowColor(category) {
+        const color = new THREE.Color(CATEGORY_COLORS[category]);
+        const hsl = { h: 0, s: 0, l: 0 };
+        color.getHSL(hsl);
+        if (category === 'Neutral') return color;
+        return color.setHSL(hsl.h, Math.min(0.95, Math.max(0.7, hsl.s)), Math.min(0.8, Math.max(0.5, hsl.l)));
+    }
+    class FlowerField {
+        group = new THREE.Group();
+        flowers = [];
+        field = null;
+        fieldFlash = new THREE.Color(0xffffff);
+        fieldFlashStart = -Infinity;
+        constructor(persona) {
+            this.persona = persona;
+            this.group.name = 'impression-flowers';
+            persona.mesh.add(this.group);
         }
         static randomSize() {
-            return THREE.MathUtils.lerp(PATCH_SIZE_MIN, PATCH_SIZE_MAX, Math.random());
+            return THREE.MathUtils.lerp(FLOWER_SIZE_MIN, FLOWER_SIZE_MAX, Math.random());
         }
-        static createPatch(category, spot, size, model) {
-            const color = CATEGORY_COLORS[category];
-            const material = new THREE.MeshPhongMaterial({
-                color: new THREE.Color(color),
-                shininess: 10,
-                // Transparent pass (still fully opaque), drawn just before the avatar icon.
-                transparent: true,
-                polygonOffset: true,
-                polygonOffsetFactor: -2,
-                // Each new patch sits a hair above the older ones, so overlaps never flicker.
-                polygonOffsetUnits: -2 - Math.min(PatchGenerator.count++, 400) * 2,
-            });
-            let geometry;
-            if (spot.object && spot.worldPosition && spot.worldQuaternion && model) {
-                const aspectY = category === 'Negative' ? 0.6 : 1;
-                const orientation = new THREE.Euler().setFromQuaternion(spot.worldQuaternion);
-                // Sizes are in persona units; the decal box is in world units, so follow the
-                // persona's scale (0.6 in AR).
-                model.updateMatrixWorld(true);
-                const worldScale = model.getWorldScale(new THREE.Vector3()).x;
-                const s = size * worldScale;
-                geometry = new DecalGeometry(
-                    spot.object,
-                    spot.worldPosition,
-                    orientation,
-                    new THREE.Vector3(s, s * aspectY, Math.max(0.04 * worldScale, s * 0.12)),
-                );
-                // FIX: DecalGeometry returns world coordinates. The patch is a child of the persona,
-                // so convert it into persona space, otherwise the persona's AR offset/scale is applied
-                // twice and the patches form a second, hidden "ghost model" behind the persona.
-                geometry.applyMatrix4(model.matrixWorld.clone().invert());
-                // Centre the geometry on the patch, so it grows from its own centre and
-                // patch.position is its real place (used to keep patches from overlapping).
-                geometry.translate(-spot.position.x, -spot.position.y, -spot.position.z);
-            } else {
-                geometry = this.fallbackGeometryFor(category);
+        /** The shimmering white particle field over the persona's surface. */
+        rebuildField() {
+            if (this.field) {
+                this.group.remove(this.field.points);
+                this.field.geometry.dispose();
             }
-            const patch = new THREE.Mesh(geometry, material);
-            patch.name = `patch-${category}-${Date.now()}`;
-            patch.userData.generatedSize = size;
-            patch.userData.isDecal = Boolean(spot.object && model);
-            patch.renderOrder = 2;
-            return patch;
+            const model = this.persona.mesh;
+            model.updateMatrixWorld(true);
+            const toLocal = model.matrixWorld.clone().invert();
+            const parts = this.persona.skinParts.filter((part) => part.geometry?.getAttribute('position'));
+            if (!parts.length) return;
+            const base = new Float32Array(FIELD_PARTICLES * 3);
+            const point = new THREE.Vector3();
+            const normal = new THREE.Vector3();
+            const normalMatrix = new THREE.Matrix3();
+            const matrix = new THREE.Matrix4();
+            for (let i = 0; i < FIELD_PARTICLES; i += 1) {
+                const part = parts[Math.floor(Math.random() * parts.length)];
+                const positions = part.geometry.getAttribute('position');
+                const normals = part.geometry.getAttribute('normal');
+                const index = Math.floor(Math.random() * positions.count);
+                matrix.multiplyMatrices(toLocal, part.matrixWorld);
+                point.fromBufferAttribute(positions, index).applyMatrix4(matrix);
+                if (normals) {
+                    normalMatrix.getNormalMatrix(matrix);
+                    normal.fromBufferAttribute(normals, index).applyMatrix3(normalMatrix).normalize();
+                    point.addScaledVector(normal, 0.01);
+                }
+                point.toArray(base, i * 3);
+            }
+            const geometry = new THREE.BufferGeometry();
+            geometry.setAttribute('position', new THREE.BufferAttribute(base.slice(), 3));
+            const material = new THREE.PointsMaterial({
+                color: 0xffffff, size: 0.016, sizeAttenuation: true, map: getGlowSprite(),
+                transparent: true, opacity: 0.5, depthWrite: false, toneMapped: false,
+            });
+            const points = new THREE.Points(geometry, material);
+            points.name = 'impression-particle-field';
+            points.frustumCulled = false;
+            points.renderOrder = 2;
+            this.group.add(points);
+            this.field = {
+                points, geometry, material, base,
+                phases: Float32Array.from({ length: FIELD_PARTICLES }, () => Math.random() * Math.PI * 2),
+            };
+        }
+        /**
+         * Adds a flower at a spot (position + orientation facing out of the body). Particles fill
+         * five rounded petals around a bright heart; the flower opens from its centre.
+         */
+        spawn(category, spot, size) {
+            const color = glowColor(category);
+            const heart = color.clone().lerp(WHITE, 0.55);
+            const radius = size / 2;
+            const petals = 5;
+            const offset = Math.random() * Math.PI * 2;
+            const target = new Float32Array(FLOWER_PARTICLES * 3);
+            const colors = new Float32Array(FLOWER_PARTICLES * 3);
+            const phases = new Float32Array(FLOWER_PARTICLES);
+            const tint = new THREE.Color();
+            for (let i = 0; i < FLOWER_PARTICLES; i += 1) {
+                const i3 = i * 3;
+                let x;
+                let y;
+                if (i < FLOWER_PARTICLES * 0.14) {
+                    // heart of the flower
+                    const angle = Math.random() * Math.PI * 2;
+                    const r = radius * 0.16 * Math.sqrt(Math.random());
+                    x = Math.cos(angle) * r;
+                    y = Math.sin(angle) * r;
+                    tint.copy(heart);
+                } else {
+                    // five rounded petals: each is a leaf shape from the heart to its tip
+                    const angle = offset + (Math.floor(Math.random() * petals) / petals) * Math.PI * 2;
+                    const u = 0.1 + 0.9 * Math.pow(Math.random(), 0.6); // along the petal
+                    const width = Math.pow(Math.sin(Math.PI * Math.min(u, 0.98)), 0.8) * 0.48; // round, widest past the middle
+                    const v = (Math.random() * 2 - 1) * width * Math.sqrt(Math.random()); // across it
+                    x = radius * (u * Math.cos(angle) - v * Math.sin(angle));
+                    y = radius * (u * Math.sin(angle) + v * Math.cos(angle));
+                    // petals are lighter at the heart and full colour towards the tip
+                    tint.copy(color).lerp(WHITE, (1 - u) * 0.45).offsetHSL(0, 0, (Math.random() - 0.5) * 0.1);
+                }
+                const r = Math.hypot(x, y);
+                target[i3] = x;
+                target[i3 + 1] = y;
+                // petals curve up slightly towards their tips, like a cup
+                target[i3 + 2] = 0.006 + (r / radius) * (r / radius) * radius * 0.25 + Math.random() * 0.004;
+                colors[i3] = tint.r;
+                colors[i3 + 1] = tint.g;
+                colors[i3 + 2] = tint.b;
+                phases[i] = Math.random() * Math.PI * 2;
+            }
+            const geometry = new THREE.BufferGeometry();
+            geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(target.length), 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            const material = new THREE.PointsMaterial({
+                size: FLOWER_POINT_SIZE * (0.8 + size * 2), sizeAttenuation: true, vertexColors: true,
+                map: getGlowSprite(), transparent: true, opacity: 1, depthWrite: false, toneMapped: false,
+            });
+            const points = new THREE.Points(geometry, material);
+            points.name = `impression-flower-${category}-${Date.now()}`;
+            points.position.copy(spot.position);
+            points.quaternion.copy(spot.quaternion);
+            points.frustumCulled = false;
+            points.renderOrder = 4;
+            this.group.add(points);
+            const flower = { points, geometry, material, target, phases, born: performance.now() };
+            this.flowers.push(flower);
+            this.fieldFlash.copy(color);
+            this.fieldFlashStart = performance.now();
+            return points;
+        }
+        clear() {
+            for (const flower of this.flowers) {
+                this.group.remove(flower.points);
+                flower.geometry.dispose();
+                flower.material.dispose();
+            }
+            this.flowers = [];
+        }
+        /** Blooming, breathing and the shimmer of the particle field. */
+        update(now) {
+            const t = now * 0.001;
+            if (this.field) {
+                const { geometry, material, base, phases } = this.field;
+                const array = geometry.getAttribute('position').array;
+                for (let i = 0; i < FIELD_PARTICLES; i += 1) {
+                    const i3 = i * 3;
+                    const phase = phases[i];
+                    array[i3] = base[i3] + Math.sin(t * 0.9 + phase) * 0.006;
+                    array[i3 + 1] = base[i3 + 1] + Math.cos(t * 0.7 + phase * 1.3) * 0.006;
+                    array[i3 + 2] = base[i3 + 2] + Math.sin(t * 0.6 + phase * 0.7) * 0.004;
+                }
+                geometry.getAttribute('position').needsUpdate = true;
+                const flashAge = (now - this.fieldFlashStart) / 1600;
+                material.color.copy(this.fieldFlash).lerp(WHITE, Math.min(Math.max(flashAge, 0), 1));
+                material.opacity = 0.3 + 0.15 * (0.5 + 0.5 * Math.sin(t * 1.6)) + (flashAge < 1 ? (1 - flashAge) * 0.45 : 0);
+            }
+            for (const flower of this.flowers) {
+                const age = Math.min((now - flower.born) / FLOWER_BLOOM_MS, 1);
+                // ease-out-back: opens a little past full size, then settles
+                const c = 1.4;
+                const open = Math.max(0, 1 + (c + 1) * Math.pow(age - 1, 3) + c * Math.pow(age - 1, 2));
+                const twist = (1 - age) * 0.9;
+                const cosT = Math.cos(twist);
+                const sinT = Math.sin(twist);
+                const array = flower.geometry.getAttribute('position').array;
+                const breathe = 1 + 0.035 * Math.sin(t * 1.4 + flower.phases[0]);
+                for (let i = 0; i < FLOWER_PARTICLES; i += 1) {
+                    const i3 = i * 3;
+                    const phase = flower.phases[i];
+                    const x = flower.target[i3] * open * breathe;
+                    const y = flower.target[i3 + 1] * open * breathe;
+                    array[i3] = x * cosT - y * sinT + Math.sin(t * 1.1 + phase) * 0.0025;
+                    array[i3 + 1] = x * sinT + y * cosT + Math.cos(t * 0.9 + phase * 1.4) * 0.0025;
+                    array[i3 + 2] = flower.target[i3 + 2] * open + (0.5 + 0.5 * Math.sin(t * 1.3 + phase)) * 0.003;
+                }
+                flower.geometry.getAttribute('position').needsUpdate = true;
+                flower.material.opacity = Math.min(1, age * 2) * (0.85 + 0.15 * (0.5 + 0.5 * Math.sin(t * 2.2 + flower.phases[0])));
+            }
         }
     }
 
@@ -130,18 +284,30 @@
         mesh;
         persona;
         avatarIcon;
+        onLoaded = null; // called after a model has been put in place
         constructor() {
             this.mesh = new THREE.Group();
-            this.persona = pickPersona();
             this.createPlaceholder();
             this.avatarIcon = createAvatarIcon();
             this.mesh.add(this.avatarIcon);
-            this.loadModel(this.persona.url, () => this.loadModel(PROTOTYPE_URL), this.persona.node);
+            this.show(pickPersona());
+        }
+        /** Shows one of the personas (each page load picks one at random). */
+        show(persona) {
+            this.persona = persona;
+            this.loadModel(persona.url, () => this.loadModel(PROTOTYPE_URL), persona.node);
+        }
+        /** Swaps to the other persona. */
+        showOther() {
+            const others = PERSONAS.filter((p) => p !== this.persona);
+            this.show(others[Math.floor(Math.random() * others.length)] ?? this.persona);
         }
         loadModel(url, onFail, nodeName) {
+            const loadToken = (this.loadToken = (this.loadToken ?? 0) + 1);
             new GLTFLoader().load(
                 url,
                 (gltf) => {
+                    if (loadToken !== this.loadToken) return; // a newer switch is already loading
                     let model = gltf.scene;
                     if (nodeName) {
                         // The loader turns spaces in names into underscores ("Persona 1" -> "Persona_1").
@@ -183,8 +349,9 @@
                     this.placeAvatarIcon(model);
                     // The two personas already carry the round avatar head in their own geometry,
                     // so the extra icon is only used on the grey fallback mannequin.
-                    if (nodeName) this.avatarIcon.visible = false;
-                    sendRuntimeEvent({ type: 'model-status', status: 'loaded', model: url });
+                    this.avatarIcon.visible = !nodeName && new URLSearchParams(window.location.search).get('icon') !== '0';
+                    sendRuntimeEvent({ type: 'model-status', status: 'loaded', model: url, persona: nodeName ?? 'prototype' });
+                    this.onLoaded?.();
                 },
                 undefined,
                 (error) => {
@@ -863,15 +1030,14 @@
                 ['placement-closer', 'Closer'], ['placement-farther', 'Farther'],
                 ['placement-lower', 'Lower'], ['placement-higher', 'Higher'],
                 ['placement-confirm', 'Confirm'],
+                ['new-person', '↻ New person'],
             ];
-            const placementWidth = 68;
-            let placementX = (CSS_WIDTH - (placementWidth * placement.length + 6 * (placement.length - 1))) / 2;
-            placement.forEach(([action, label]) => {
-                buttons.push({
-                    action, label, x: placementX, y, w: placementWidth, h: 34, radius: 7,
-                    background: action === 'placement-confirm' ? '#15803d' : '#334155', color: 'white',
-                });
-                placementX += placementWidth + 6;
+            const placementWidths = placement.map(([, label]) => Math.max(68, ctx.measureText(label).width + 20));
+            let placementX = (CSS_WIDTH - (placementWidths.reduce((a, b) => a + b, 0) + 6 * (placement.length - 1))) / 2;
+            placement.forEach(([action, label], i) => {
+                const background = action === 'placement-confirm' ? '#15803d' : action === 'new-person' ? '#6d3bd4' : '#334155';
+                buttons.push({ action, label, x: placementX, y, w: placementWidths[i], h: 34, radius: 7, background, color: 'white' });
+                placementX += placementWidths[i] + 6;
             });
             y += 46;
             const choices = [
@@ -1069,7 +1235,6 @@
     const AR_PANEL_DISTANCE = 0.65;
     const AR_PANEL_SIDE = -0.45;
     const AR_PANEL_BELOW_EYE = 0.25;
-    const PATCH_GROW_MS = 600;
     // A 2 mm surface-normal offset prevents z-fighting without visibly floating.
     const PART_FIT = {
         head: { size: 1, lift: 0.002 }, nose: { size: 1, lift: 0.002 }, ear: { size: 1, lift: 0.002 },
@@ -1199,7 +1364,6 @@
         xrPanel = new XRPanel();
         controllers = [];
         raycaster = new THREE.Raycaster();
-        growingPatches = [];
         patches = [];
         constructor() {
             const appElement = document.getElementById('app');
@@ -1229,6 +1393,8 @@
             rimLight.position.set(-4, 5, -6);
             this.scene.add(rimLight);
             this.persona = new PersonaModel();
+            this.flowers = new FlowerField(this.persona);
+            this.persona.onLoaded = () => this.flowers.rebuildField();
             this.scene.add(this.persona.mesh);
             this.xrPanel.mesh.visible = false;
             this.scene.add(this.xrPanel.mesh);
@@ -1265,6 +1431,7 @@
               <button type="button" data-placement="lower">Lower</button>
               <button type="button" data-placement="higher">Higher</button>
               <button type="button" data-placement="confirm">Confirm placement</button>
+              <button type="button" id="btn-new-person" title="Show the other person">↻ New person</button>
             </div>
           </div>
         `;
@@ -1274,6 +1441,7 @@
             document.getElementById('btn-negative').addEventListener('click', () => this.addPatch('Negative'));
             document.getElementById('btn-neutral').addEventListener('click', () => this.addPatch('Neutral'));
             document.getElementById('btn-positive').addEventListener('click', () => this.addPatch('Positive'));
+            document.getElementById('btn-new-person').addEventListener('click', () => this.switchPersona());
             overlay.querySelectorAll('[data-placement]').forEach((button) => {
                 button.addEventListener('click', () => this.adjustPlacement(button.dataset.placement));
             });
@@ -1356,6 +1524,9 @@
             this.xrPanel.flashPressed(action);
             if (action === 'voice') {
                 document.getElementById('btn-voice').click();
+            }
+            else if (action === 'new-person') {
+                this.switchPersona();
             }
             else if (action.startsWith('placement-')) {
                 this.adjustPlacement(action.replace('placement-', ''));
@@ -1513,23 +1684,33 @@
             const score = transcript
                 ? classifyTranscript(transcript).score
                 : category === 'Positive' ? 1 : category === 'Negative' ? -1 : 0;
-            let size = PatchGenerator.randomSize();
+            const size = FlowerField.randomSize();
             const spot = this.findFreePatchSpot(region, size);
-            // The head is small: a full-size patch would swallow it and the avatar icon, so
-            // patches on the head and neck stay smaller.
-            if (['head', 'nose', 'ear', 'neck'].includes(spot.part)) size = Math.min(size, 0.17);
-            const patch = PatchGenerator.createPatch(category, spot, size, this.persona.mesh);
-            patch.position.copy(spot.position);
-            if (!patch.userData.isDecal) patch.quaternion.copy(spot.quaternion);
-            patch.userData.size = size;
-            patch.userData.part = spot.part;
-            patch.userData.region = region;
-            // Attach to the persona so patches follow it when it is placed in front of the user in AR.
-            patch.scale.setScalar(0.001);
-            this.persona.mesh.add(patch);
-            this.patches.push(patch);
-            this.growingPatches.push({ mesh: patch, born: performance.now(), size, isDecal: patch.userData.isDecal });
+            // Each impression blooms as a flower of glowing particles on that spot. The flowers are
+            // children of the persona, so they follow it when it is placed in front of the user in AR.
+            const flower = this.flowers.spawn(category, spot, size);
+            flower.userData.size = size;
+            flower.userData.part = spot.part;
+            flower.userData.region = region;
+            this.patches.push(flower);
             sendRuntimeEvent({ type: 'impression', category, score, transcript, region });
+        }
+        /** "New person": swap to the other persona and start again with no flowers. */
+        switchPersona() {
+            this.flowers.clear();
+            this.patches = [];
+            this.persona.showOther();
+            const message = 'New person — what is your first impression?';
+            this.xrPanel.setStatus(message, 'ready');
+            this.xrPanel.setTranscript('');
+            const status = document.getElementById('voice-status');
+            if (status) {
+                status.textContent = message;
+                status.dataset.state = 'ready';
+            }
+            const transcript = document.getElementById('voice-transcript');
+            if (transcript) transcript.hidden = true;
+            sendRuntimeEvent({ type: 'persona-switch', persona: this.persona.persona.id });
         }
         /**
          * Finds a free spot on the outside of the wanted body parts. Spots come from rays cast at
@@ -1687,16 +1868,6 @@
             const cover = raycaster.intersectObjects(parts, false)[0];
             return !(cover && cover.distance < reach - 0.004);
         }
-        // New patches grow in with a small overshoot so the participant sees their contribution land.
-        updatePatches(now) {
-            this.growingPatches = this.growingPatches.filter(({ mesh, born, size, isDecal }) => {
-                const t = Math.min((now - born) / PATCH_GROW_MS, 1);
-                const c = 1.70158;
-                const eased = 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2);
-                mesh.scale.setScalar(isDecal ? Math.max(eased, 0.001) : Math.max(eased * size, 0.001));
-                return t < 1;
-            });
-        }
         // Fixed placement, computed once per session from the headset's real eye height: the
         // persona straight ahead with its eyes level with the participant's, the panel close and
         // just below the eye line, tilted to face them.
@@ -1759,7 +1930,7 @@
                     }
                 }
                 const now = performance.now();
-                this.updatePatches(now);
+                this.flowers.update(now);
                 if (this.renderer.xr.isPresenting) {
                     this.updateXRInput();
                     this.xrPanel.update(now);
