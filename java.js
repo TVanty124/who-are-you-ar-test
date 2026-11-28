@@ -51,6 +51,7 @@
     const PATCH_SIZE_MIN = MODEL_REFERENCE_DIMENSION * 0.20;
     const PATCH_SIZE_MAX = MODEL_REFERENCE_DIMENSION * 0.40;
     class PatchGenerator {
+        static count = 0;
         // One flat 2D shape per impression, laid against the body and oriented to its surface
         // normal: Positive = filled pink circle, Negative = navy rectangle, Neutral = white square.
         static fallbackGeometryFor(category) {
@@ -61,32 +62,48 @@
         static randomSize() {
             return THREE.MathUtils.lerp(PATCH_SIZE_MIN, PATCH_SIZE_MAX, Math.random());
         }
-        static createPatch(category, spot, size) {
+        static createPatch(category, spot, size, model) {
             const color = CATEGORY_COLORS[category];
             const material = new THREE.MeshPhongMaterial({
                 color: new THREE.Color(color),
                 shininess: 10,
+                // Transparent pass (still fully opaque), drawn just before the avatar icon.
+                transparent: true,
                 polygonOffset: true,
                 polygonOffsetFactor: -2,
-                polygonOffsetUnits: -2,
+                // Each new patch sits a hair above the older ones, so overlaps never flicker.
+                polygonOffsetUnits: -2 - Math.min(PatchGenerator.count++, 400) * 2,
             });
             let geometry;
-            if (spot.object && spot.worldPosition && spot.worldQuaternion) {
+            if (spot.object && spot.worldPosition && spot.worldQuaternion && model) {
                 const aspectY = category === 'Negative' ? 0.6 : 1;
                 const orientation = new THREE.Euler().setFromQuaternion(spot.worldQuaternion);
+                // Sizes are in persona units; the decal box is in world units, so follow the
+                // persona's scale (0.6 in AR).
+                model.updateMatrixWorld(true);
+                const worldScale = model.getWorldScale(new THREE.Vector3()).x;
+                const s = size * worldScale;
                 geometry = new DecalGeometry(
                     spot.object,
                     spot.worldPosition,
                     orientation,
-                    new THREE.Vector3(size, size * aspectY, Math.max(0.04, size * 0.12)),
+                    new THREE.Vector3(s, s * aspectY, Math.max(0.04 * worldScale, s * 0.12)),
                 );
+                // FIX: DecalGeometry returns world coordinates. The patch is a child of the persona,
+                // so convert it into persona space, otherwise the persona's AR offset/scale is applied
+                // twice and the patches form a second, hidden "ghost model" behind the persona.
+                geometry.applyMatrix4(model.matrixWorld.clone().invert());
+                // Centre the geometry on the patch, so it grows from its own centre and
+                // patch.position is its real place (used to keep patches from overlapping).
+                geometry.translate(-spot.position.x, -spot.position.y, -spot.position.z);
             } else {
                 geometry = this.fallbackGeometryFor(category);
             }
             const patch = new THREE.Mesh(geometry, material);
             patch.name = `patch-${category}-${Date.now()}`;
             patch.userData.generatedSize = size;
-            patch.userData.isDecal = Boolean(spot.object);
+            patch.userData.isDecal = Boolean(spot.object && model);
+            patch.renderOrder = 2;
             return patch;
         }
     }
@@ -94,40 +111,111 @@
     // ---------------------------------------------------------------------------
     // Persona model
     // ---------------------------------------------------------------------------
+    // Two personas: same body, different pose. Both live in one file as the nodes
+    // "Persona 1" and "Persona 2"; each visit picks one at random (or ?persona=1 / ?persona=2).
+    // If the file cannot load, the grey prototype mannequin is shown instead. The chosen persona
+    // is scaled to 1.77 m, stood on the floor and centred automatically.
+    const PERSONA_FILE = 'assets/personas/personas.glb';
+    const PERSONAS = [
+        { id: '1', url: PERSONA_FILE, node: 'Persona 1' },
+        { id: '2', url: PERSONA_FILE, node: 'Persona 2' },
+    ];
+    const PROTOTYPE_URL = 'assets/prototype_persona/prototype_persona.gltf';
+    function pickPersona() {
+        const wanted = new URLSearchParams(window.location.search).get('persona');
+        return PERSONAS.find((p) => p.id === wanted) ?? PERSONAS[Math.floor(Math.random() * PERSONAS.length)];
+    }
+    const KNOWN_PARTS = ['head', 'nose', 'ear', 'neck', 'torso', 'shoulder', 'upper-arm', 'forearm', 'hand', 'thigh', 'calf', 'foot'];
     class PersonaModel {
         mesh;
+        persona;
+        avatarIcon;
         constructor() {
             this.mesh = new THREE.Group();
+            this.persona = pickPersona();
             this.createPlaceholder();
-            this.loadPrototype();
+            this.avatarIcon = createAvatarIcon();
+            this.mesh.add(this.avatarIcon);
+            this.loadModel(this.persona.url, () => this.loadModel(PROTOTYPE_URL), this.persona.node);
         }
-        loadPrototype() {
+        loadModel(url, onFail, nodeName) {
             new GLTFLoader().load(
-                'assets/prototype_persona/prototype_persona.gltf',
+                url,
                 (gltf) => {
-                    for (const child of [...this.mesh.children]) {
-                        if (child.userData.skin) this.mesh.remove(child);
+                    let model = gltf.scene;
+                    if (nodeName) {
+                        // The loader turns spaces in names into underscores ("Persona 1" -> "Persona_1").
+                        const node = gltf.scene.getObjectByName(nodeName)
+                            ?? gltf.scene.getObjectByName(nodeName.replace(/\s+/g, '_'));
+                        if (!node) {
+                            console.warn(`Persona "${nodeName}" not found in ${url}.`);
+                            onFail?.();
+                            return;
+                        }
+                        node.removeFromParent();
+                        node.position.set(0, 0, 0);
+                        model = new THREE.Group();
+                        model.add(node);
                     }
-                    gltf.scene.traverse((child) => {
+                    for (const child of [...this.mesh.children]) {
+                        if (child.userData.skin || child.userData.loadedModel) this.mesh.remove(child);
+                    }
+                    // Same matte grey "clay" as the mannequin, so the coloured impressions stand out
+                    // (the persona file has no materials of its own).
+                    const clay = new THREE.MeshStandardMaterial({ color: 0xb4b4b4, roughness: 0.62, metalness: 0 });
+                    model.userData.loadedModel = true;
+                    this.fitToHeight(model);
+                    model.traverse((child) => {
                         if (!child.isMesh) return;
+                        if (nodeName) child.material = clay;
                         const sourceName = child.name.toLowerCase();
-                        child.userData.skin = true;
-                        child.userData.bodyPart = sourceName
+                        const part = sourceName
                             .replace(/_(left|right)(_\d+)?$/, '')
                             .replace(/_\d+$/, '')
                             .replaceAll('_', '-');
+                        child.userData.skin = true;
+                        // Models without named body parts get their part from the height of the hit.
+                        child.userData.bodyPart = KNOWN_PARTS.includes(part) ? part : null;
                         child.castShadow = true;
                         child.receiveShadow = true;
                     });
-                    this.mesh.add(gltf.scene);
-                    sendRuntimeEvent({ type: 'model-status', status: 'loaded', model: 'prototype_persona.gltf' });
+                    this.mesh.add(model);
+                    this.placeAvatarIcon(model);
+                    // The two personas already carry the round avatar head in their own geometry,
+                    // so the extra icon is only used on the grey fallback mannequin.
+                    if (nodeName) this.avatarIcon.visible = false;
+                    sendRuntimeEvent({ type: 'model-status', status: 'loaded', model: url });
                 },
                 undefined,
                 (error) => {
-                    console.error('Prototype glTF failed to load; keeping procedural fallback.', error);
+                    console.warn(`Persona model ${url} not available.`, error?.message ?? error);
                     sendRuntimeEvent({ type: 'model-status', status: 'fallback', detail: String(error) });
+                    onFail?.();
                 },
             );
+        }
+        /** Scales a model to the 1.77 m reference height, feet on the floor, centred. */
+        fitToHeight(model) {
+            model.updateMatrixWorld(true);
+            const box = new THREE.Box3().setFromObject(model);
+            const size = box.getSize(new THREE.Vector3());
+            if (size.y <= 0) return;
+            if (Math.abs(size.y - MODEL_REFERENCE_DIMENSION) > 0.02) {
+                model.scale.multiplyScalar(MODEL_REFERENCE_DIMENSION / size.y);
+                model.updateMatrixWorld(true);
+                box.setFromObject(model);
+            }
+            const centre = box.getCenter(new THREE.Vector3());
+            model.position.x -= centre.x;
+            model.position.z -= centre.z;
+            model.position.y -= box.min.y;
+            model.updateMatrixWorld(true);
+        }
+        /** The grey "online user" avatar sits over the head, like a default profile picture. */
+        placeAvatarIcon(model) {
+            const box = new THREE.Box3().setFromObject(model);
+            const top = Number.isFinite(box.max.y) ? box.max.y : 1.77;
+            this.avatarIcon.position.set(0, top - 0.13, 0.06);
         }
         createPlaceholder() {
             // Stylised human mannequin built from simple shapes: about 1.77 m tall, standing on
@@ -186,6 +274,46 @@
             }
             return new THREE.Vector3(0, 1.6, 0); // Default to head level
         }
+    }
+    // Grey default-profile avatar (circle with head and shoulders), always facing the viewer.
+    function createAvatarIcon() {
+        const size = 256;
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        const c = size / 2;
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(c, c, c - 2, 0, Math.PI * 2);
+        ctx.clip();
+        ctx.fillStyle = '#e9eaec';
+        ctx.fillRect(0, 0, size, size);
+        ctx.fillStyle = '#8b9097';
+        ctx.beginPath();
+        ctx.arc(c, size * 0.39, size * 0.17, 0, Math.PI * 2); // head
+        ctx.fill();
+        ctx.beginPath();
+        ctx.ellipse(c, size * 0.93, size * 0.33, size * 0.3, 0, Math.PI, 0); // shoulders
+        ctx.fill();
+        ctx.restore();
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.08)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(c, c, c - 2, 0, Math.PI * 2);
+        ctx.stroke();
+        const texture = new THREE.CanvasTexture(canvas);
+        texture.colorSpace = THREE.SRGBColorSpace;
+        const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+            map: texture, transparent: true, opacity: 0.9, depthWrite: false, toneMapped: false,
+        }));
+        sprite.name = 'avatar-icon';
+        sprite.scale.set(0.34, 0.34, 1);
+        sprite.position.set(0, 1.64, 0.06);
+        // Drawn over the patches, slightly see-through, so impressions on the face still show.
+        sprite.renderOrder = 3;
+        sprite.raycast = () => {}; // never blocks patch placement
+        if (new URLSearchParams(window.location.search).get('icon') === '0') sprite.visible = false;
+        return sprite;
     }
     function createContactShadow() {
         const size = 128;
@@ -543,7 +671,7 @@
                 onStation: (online) => {
                     if (!online && this.active) {
                         this.active = false;
-                        this.callbacks.onStatus('Error', 'laptop voice station offline');
+                        this.callbacks.onStatus('Error', 'laptop voice station is not open. On the laptop, open this page with ?station in Chrome and press the mic once.');
                     }
                     this.onStation(online);
                 },
@@ -562,7 +690,7 @@
                 return;
             }
             if (!this.relay.stationOnline) {
-                this.callbacks.onStatus('Error', 'laptop voice station offline');
+                this.callbacks.onStatus('Error', 'laptop voice station is not open. On the laptop, open this page with ?station in Chrome and press the mic once.');
                 return;
             }
             this.active = true;
@@ -609,7 +737,7 @@
     const CSS_WIDTH = 590;
     const FONT_FAMILY = 'Inter, system-ui, Avenir, Helvetica, Arial, sans-serif';
     // Physical width of the panel in metres.
-    const PANEL_WIDTH_M = 0.75;
+    const PANEL_WIDTH_M = 0.5;
     const STATUS_COLORS = {
         ready: 'rgba(255, 255, 255, 0.7)',
         listening: '#E88AB8',
@@ -929,14 +1057,19 @@
     // headset when the session starts, facing the way the participant looked.
     // The persona is placed once at a fixed spot in that space and never moves afterwards,
     // so it stays put while the participant walks around (no hit-test, no head-following).
-    const AR_MODEL_DISTANCE = 1.0; // metres in front of the starting position
-    const AR_MODEL_SCALE = 0.6;
+    const AR_MODEL_DISTANCE = 1.5; // metres in front of the starting position
+    const AR_MODEL_SCALE = 1; // life size
+    // The persona's eyes are put at the participant's own eye level (read from the headset), so it
+    // also looks right when the headset's floor height is wrong or the participant is seated.
+    const PERSONA_EYE_HEIGHT = 1.65; // on the 1.77 m persona
+    const DEFAULT_EYE_HEIGHT = 1.6; // used only when the headset gives no pose
     // The in-world panel sits above the persona, like the HTML panel sits above it on screen.
-    const AR_PANEL_HEIGHT = 1.55; // metres above the floor (panel centre)
-    const AR_PANEL_DISTANCE = 1.35; // slightly in front of the persona
+    // The panel sits close, a little below the eye line and to the left, turned to face the
+    // participant, so it is easy to reach and never covers the persona.
+    const AR_PANEL_DISTANCE = 0.65;
+    const AR_PANEL_SIDE = -0.45;
+    const AR_PANEL_BELOW_EYE = 0.25;
     const PATCH_GROW_MS = 600;
-    // Unit-geometry corners. The generated 0.354–0.708 m scale is applied per patch.
-    const PATCH_CORNERS = [[-0.5, -0.5], [0.5, -0.5], [-0.5, 0.5], [0.5, 0.5], [0, 0]];
     // A 2 mm surface-normal offset prevents z-fighting without visibly floating.
     const PART_FIT = {
         head: { size: 1, lift: 0.002 }, nose: { size: 1, lift: 0.002 }, ear: { size: 1, lift: 0.002 },
@@ -945,6 +1078,19 @@
         thigh: { size: 1, lift: 0.002 }, calf: { size: 1, lift: 0.002 }, foot: { size: 1, lift: 0.002 },
     };
     const BODY_PARTS = Object.keys(PART_FIT);
+    /** Body part from a point on a 1.77 m persona (for models without named parts). */
+    function partFromPoint(p) {
+        const x = Math.abs(p.x);
+        if (p.y > 1.5) return 'head';
+        if (p.y > 1.42) return x > 0.12 ? 'shoulder' : 'neck';
+        if (x > 0.2 && p.y > 1.1) return 'upper-arm';
+        if (x > 0.2 && p.y > 0.86) return 'forearm';
+        if (x > 0.2 && p.y > 0.7) return 'hand';
+        if (p.y > 0.86) return 'torso';
+        if (p.y > 0.5) return 'thigh';
+        if (p.y > 0.1) return 'calf';
+        return 'foot';
+    }
     const FACE = ['head', 'nose'];
     // Where each spot on the persona is: an anchor point (persona coordinates, on the front of the
     // body; one per side for paired parts) and the body parts a patch for it may sit on.
@@ -1049,6 +1195,7 @@
         pendingARPlacement = false;
         modelDistance = AR_MODEL_DISTANCE;
         modelYOffset = 0;
+        arBaseY = 0;
         xrPanel = new XRPanel();
         controllers = [];
         raycaster = new THREE.Raycaster();
@@ -1218,12 +1365,12 @@
             }
         }
         adjustPlacement(action) {
-            if (action === 'closer') this.modelDistance = Math.max(0.6, this.modelDistance - 0.1);
+            if (action === 'closer') this.modelDistance = Math.max(1.0, this.modelDistance - 0.1);
             if (action === 'farther') this.modelDistance = Math.min(2.0, this.modelDistance + 0.1);
             if (action === 'lower') this.modelYOffset = Math.max(-0.5, this.modelYOffset - 0.05);
             if (action === 'higher') this.modelYOffset = Math.min(0.5, this.modelYOffset + 0.05);
             if (this.renderer.xr.isPresenting) {
-                this.persona.mesh.position.set(0, this.modelYOffset, -this.modelDistance);
+                this.persona.mesh.position.set(0, this.arBaseY + this.modelYOffset, -this.modelDistance);
             }
             const confirmed = action === 'confirm';
             const message = confirmed
@@ -1341,7 +1488,7 @@
                     if (online)
                         showStatus('Ready');
                     else
-                        showStatus('Error', 'laptop voice station offline');
+                        showStatus('Error', 'laptop voice station is not open. On the laptop, open this page with ?station in Chrome and press the mic once.');
                 });
                 micButton.addEventListener('click', () => remote.toggle());
                 return;
@@ -1366,13 +1513,14 @@
             const score = transcript
                 ? classifyTranscript(transcript).score
                 : category === 'Positive' ? 1 : category === 'Negative' ? -1 : 0;
-            const size = PatchGenerator.randomSize();
+            let size = PatchGenerator.randomSize();
             const spot = this.findFreePatchSpot(region, size);
-            const patch = PatchGenerator.createPatch(category, spot, size);
-            if (!patch.userData.isDecal) {
-                patch.position.copy(spot.position);
-                patch.quaternion.copy(spot.quaternion);
-            }
+            // The head is small: a full-size patch would swallow it and the avatar icon, so
+            // patches on the head and neck stay smaller.
+            if (['head', 'nose', 'ear', 'neck'].includes(spot.part)) size = Math.min(size, 0.17);
+            const patch = PatchGenerator.createPatch(category, spot, size, this.persona.mesh);
+            patch.position.copy(spot.position);
+            if (!patch.userData.isDecal) patch.quaternion.copy(spot.quaternion);
             patch.userData.size = size;
             patch.userData.part = spot.part;
             patch.userData.region = region;
@@ -1394,17 +1542,21 @@
             const model = this.persona.mesh;
             model.updateMatrixWorld(true);
             const toLocal = model.matrixWorld.clone().invert();
+            const partOf = (hit) => hit.object.userData.bodyPart
+                ?? (KNOWN_PARTS.includes(hit.object.name) ? hit.object.name : partFromPoint(hit.point.clone().applyMatrix4(toLocal)));
             const allParts = this.persona.skinParts;
             const raycaster = new THREE.Raycaster();
             const probe = new THREE.Object3D(); // stand-in patch used to test each spot
             model.add(probe);
             const spotInfo = SPOTS[region] ?? SPOTS.face;
-            const patchRadius = () => Math.SQRT1_2 * patchSize;
-            // Positive when the spot is free: room left after both patches' half-diagonals.
+            // Positive when the spot is free enough. Patches are big (20–40% of the body) and wrap
+            // around it, so they may overlap a little, like bandages, but their centres keep apart
+            // so every new impression shows up in a new place.
             const room = (c) => this.patches.reduce(
-                (min, p) => Math.min(min, p.position.distanceTo(c.position) - patchRadius() - Math.SQRT1_2 * p.userData.size),
+                (min, p) => Math.min(min, p.position.distanceTo(c.position) - 0.32 * (patchSize + p.userData.size)),
                 Infinity,
             );
+            let leastCrowded = null; // fallback when the body is full: the spot with the most room
             // Look at points around the anchor from the front (or the outer side for parts on the
             // left/right), and keep spots on the allowed parts that are clear and free.
             const sample = (anchor, radius, partNames, count) => {
@@ -1418,7 +1570,7 @@
                     const origin = aim.clone().addScaledVector(dirLocal, -2).applyMatrix4(model.matrixWorld);
                     raycaster.set(origin, dirLocal.clone().transformDirection(model.matrixWorld));
                     const hit = raycaster.intersectObjects(allParts, false)[0];
-                    const bodyPart = hit?.object?.userData?.bodyPart ?? hit?.object?.name;
+                    const bodyPart = hit ? partOf(hit) : null;
                     if (!hit || !hit.face || !partNames.includes(bodyPart)) continue;
                     const normal = hit.face.normal.clone()
                         .applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld))
@@ -1446,7 +1598,9 @@
                         worldQuaternion: probe.getWorldQuaternion(new THREE.Quaternion()),
                         distance: position.distanceTo(anchor),
                     };
-                    if (room(candidate) >= 0.004) found.push(candidate);
+                    candidate.room = room(candidate);
+                    if (candidate.room >= 0.004) found.push(candidate);
+                    else if (!leastCrowded || candidate.room > leastCrowded.room) leastCrowded = candidate;
                 }
                 return found;
             };
@@ -1474,6 +1628,7 @@
             }
             model.remove(probe);
             if (spot) return spot;
+            if (leastCrowded) return leastCrowded;
 
             // Large 20–40% decals may not pass the conservative corner/overlap test on a
             // requested small body part. Distribute fallbacks across the body instead of
@@ -1501,7 +1656,7 @@
                 probe.lookAt(position.clone().add(normal));
                 probe.rotateZ((Math.random() - 0.5) * Math.PI / 2);
                 return {
-                    part: hit.object.userData.bodyPart ?? hit.object.name,
+                    part: partOf(hit),
                     object: hit.object,
                     normal,
                     position,
@@ -1517,24 +1672,20 @@
             };
         }
         /**
-         * A spot is clear when the whole patch sits outside the body (all four corners above the
-         * surface) and nothing else of the body covers it.
+         * A spot is clear when nothing else of the body covers its centre. (Patches are decals that
+         * wrap around the body, so their corners do not need to sit flat on it. The old corner test
+         * rejected every spot for these large patches, so all of them fell back to the same few
+         * places and stacked on top of each other.)
          */
         isPatchSpotClear(probe, parts, raycaster) {
             probe.updateMatrixWorld(true);
             const out = new THREE.Vector3(0, 0, 1).transformDirection(probe.matrixWorld);
             const into = out.clone().negate();
             const centre = probe.getWorldPosition(new THREE.Vector3());
-            raycaster.set(centre.clone().addScaledVector(out, 0.5), into);
+            const reach = 0.5 * probe.parent.getWorldScale(new THREE.Vector3()).x;
+            raycaster.set(centre.clone().addScaledVector(out, reach), into);
             const cover = raycaster.intersectObjects(parts, false)[0];
-            if (cover && cover.distance < 0.5) return false;
-            for (const [x, y] of PATCH_CORNERS) {
-                const corner = new THREE.Vector3(x, y, -0.004).applyMatrix4(probe.matrixWorld);
-                raycaster.set(corner.addScaledVector(out, 0.2), into);
-                const hit = raycaster.intersectObjects(parts, false)[0];
-                if (hit && hit.distance < 0.2 + 0.001) return false;
-            }
-            return true;
+            return !(cover && cover.distance < reach - 0.004);
         }
         // New patches grow in with a small overshoot so the participant sees their contribution land.
         updatePatches(now) {
@@ -1546,23 +1697,23 @@
                 return t < 1;
             });
         }
-        // Fixed placement in the 'local-floor' space: straight ahead of the starting position,
-        // standing on the floor and facing the participant. Computed once per session.
-        placePersonaInAR() {
-            this.persona.mesh.position.set(0, this.modelYOffset, -this.modelDistance);
+        // Fixed placement, computed once per session from the headset's real eye height: the
+        // persona straight ahead with its eyes level with the participant's, the panel close and
+        // just below the eye line, tilted to face them.
+        placePersonaInAR(eyeY) {
+            this.arBaseY = eyeY - PERSONA_EYE_HEIGHT * AR_MODEL_SCALE;
+            this.persona.mesh.position.set(0, this.arBaseY + this.modelYOffset, -this.modelDistance);
             this.persona.mesh.rotation.set(0, 0, 0);
             this.persona.mesh.scale.setScalar(AR_MODEL_SCALE);
-            // >>> CHANGE 3c: put the panel at the participant's real eye line (read from the headset on
-            // the first XR frame), but never lower than just above the persona's head, so it is
-            // always in view and never covers the model. AR_PANEL_HEIGHT is only the fallback.
-            const eyeY = this.renderer.xr.getCamera().position.y;
-            const headTop = 1.8 * AR_MODEL_SCALE;
-            const halfPanel = this.xrPanel.mesh.scale.y / 2;
-            const wantedY = eyeY > 0.3 ? eyeY + 0.05 : AR_PANEL_HEIGHT;
-            const panelY = Math.max(wantedY, headTop + 0.12 + halfPanel);
-            this.xrPanel.mesh.position.set(0, panelY, -AR_PANEL_DISTANCE);
-            this.xrPanel.mesh.rotation.set(0, 0, 0);
+            this.xrPanel.mesh.position.set(AR_PANEL_SIDE, eyeY - AR_PANEL_BELOW_EYE, -AR_PANEL_DISTANCE);
+            this.xrPanel.mesh.lookAt(0, eyeY, 0);
             this.adjustPlacement('preview');
+        }
+        /** Eye height from the headset pose of this frame, or null when there is none yet. */
+        readEyeHeight(frame) {
+            const space = this.renderer.xr.getReferenceSpace();
+            const pose = frame && space ? frame.getViewerPose(space) : null;
+            return pose ? pose.transform.position.y : null;
         }
         resetPersonaPlacement() {
             this.persona.mesh.position.set(0, 0, 0);
@@ -1596,10 +1747,16 @@
         }
         animate() {
             // setAnimationLoop is required for WebXR; requestAnimationFrame is paused while presenting.
-            this.renderer.setAnimationLoop(() => {
+            this.renderer.setAnimationLoop((time, frame) => {
                 if (this.pendingARPlacement) {
-                    this.pendingARPlacement = false;
-                    this.placePersonaInAR();
+                    // Wait (up to ~1 s) for the first frame with a headset pose.
+                    const eyeY = this.readEyeHeight(frame);
+                    this.placementTries = (this.placementTries ?? 0) + 1;
+                    if (eyeY !== null || this.placementTries > 60) {
+                        this.pendingARPlacement = false;
+                        this.placementTries = 0;
+                        this.placePersonaInAR(eyeY ?? DEFAULT_EYE_HEIGHT);
+                    }
                 }
                 const now = performance.now();
                 this.updatePatches(now);
