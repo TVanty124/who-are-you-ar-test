@@ -8,6 +8,7 @@
     const THREE = await import('three');
     const { ARButton } = await import('three/addons/webxr/ARButton.js');
     const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
+    const { DecalGeometry } = await import('three/addons/geometries/DecalGeometry.js');
     // Fast ray casting against the persona (a BVH per mesh), so finding a spot for a flower is
     // instant even on the headset. Without it, three.js tests every triangle of the model.
     try {
@@ -182,11 +183,13 @@
     // ---------------------------------------------------------------------------
     // Each impression appears on the body as a small comment card, like a comment under a video:
     // grey default avatar, a numbered username (1, 2, 3...), how long ago, and the words that were
-    // said. A thin stripe on the left shows the impression colour. Cards always turn to face the
-    // viewer, pop in, and stay; earlier comments remain visible.
-    const CARD_WIDTH_M = 0.3; // card width in metres (on the 1.77 m persona)
-    const CARD_SPACING_M = 0.2; // how far apart cards are placed on the body
-    const CARD_SPACING_WHEN_FULL_M = 0.1;
+    // said. A thin stripe on the left shows the impression colour. The card is stuck onto the skin
+    // like a sticker: projected along the body's surface normal so it wraps over the curves
+    // (DecalGeometry), kept upright. Cards pop in and stay; earlier comments remain visible.
+    const CARD_WIDTH_M = 0.22; // card width in metres (on the 1.77 m persona)
+    const CARD_DEPTH_M = 0.08; // how deep the sticker wraps around curves
+    const CARD_SPACING_M = 0.15; // how far apart cards are placed on the body
+    const CARD_SPACING_WHEN_FULL_M = 0.08;
     const CARD_POP_MS = 450;
     const CARD_PX_W = 480;
     const CARD_FONT = '"Roboto", "Segoe UI", Arial, sans-serif';
@@ -243,21 +246,15 @@
         const H = Math.max(pad * 2 + avatar + 8, pad + 34 + 12 + lines.length * 46 + pad);
         if (canvas.height !== H) canvas.height = H;
         ctx.clearRect(0, 0, W, H);
-        // card with a soft shadow
-        ctx.save();
-        ctx.shadowColor = 'rgba(0,0,0,0.22)';
-        ctx.shadowBlur = 10;
-        ctx.shadowOffsetY = 3;
-        drawRoundRect(ctx, 6, 4, W - 12, H - 12, 14);
+        drawRoundRect(ctx, 0, 0, W, H, 16);
         ctx.fillStyle = '#ffffff';
         ctx.fill();
-        ctx.restore();
         // impression colour stripe
         ctx.save();
-        drawRoundRect(ctx, 6, 4, W - 12, H - 12, 14);
+        drawRoundRect(ctx, 0, 0, W, H, 16);
         ctx.clip();
         ctx.fillStyle = color;
-        ctx.fillRect(6, 4, 12, H - 12);
+        ctx.fillRect(0, 0, 14, H);
         ctx.restore();
         // default avatar: blue-grey circle with a light head and shoulders
         const cx = pad + 6 + avatar / 2;
@@ -301,7 +298,7 @@
             this.group.name = 'impression-comments';
             persona.mesh.add(this.group);
         }
-        /** Adds a comment card at a spot on the body (position + orientation facing out). */
+        /** Sticks a comment card onto the body at a spot (position + outward normal). */
         spawn(category, spot, transcript) {
             this.count += 1;
             const text = transcript.trim()
@@ -315,25 +312,63 @@
             const texture = new THREE.CanvasTexture(canvas);
             texture.colorSpace = THREE.SRGBColorSpace;
             texture.anisotropy = 4;
-            const material = new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthWrite: false, depthTest: false, toneMapped: false, side: THREE.DoubleSide });
-            const geometry = new THREE.PlaneGeometry(1, 1);
-            const card = new THREE.Mesh(geometry, material);
-            card.name = `impression-comment-${this.count}`;
-            card.renderOrder = 10 + this.count; // newer comments on top
+            const material = new THREE.MeshBasicMaterial({
+                map: texture,
+                transparent: true,
+                toneMapped: false,
+                depthWrite: false,
+                polygonOffset: true,
+                polygonOffsetFactor: -4,
+                polygonOffsetUnits: -4 - Math.min(this.count, 200), // newer cards on top of older ones
+            });
+            // narrower stickers on thin parts (arms, legs, neck), so they do not hang off the edge
+            const thin = ['upper-arm', 'forearm', 'hand', 'calf', 'foot', 'neck', 'nose', 'ear'].includes(spot.part);
+            const width = thin ? CARD_WIDTH_M * 0.7 : CARD_WIDTH_M;
+            const height = width * (pxH / CARD_PX_W);
+            // Upright on the body: the card's face follows the surface normal, its top points up.
+            const normal = (spot.normal ?? new THREE.Vector3(0, 0, 1).applyQuaternion(spot.quaternion)).clone().normalize();
+            const up = new THREE.Vector3(0, 1, 0);
+            if (Math.abs(normal.dot(up)) > 0.95) up.set(0, 0, -1);
+            const xAxis = new THREE.Vector3().crossVectors(up, normal).normalize();
+            const yAxis = new THREE.Vector3().crossVectors(normal, xAxis);
+            const localQuaternion = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(xAxis, yAxis, normal));
+            const model = this.persona.mesh;
+            let geometry = null;
+            if (spot.object) {
+                model.updateMatrixWorld(true);
+                const worldScale = model.getWorldScale(new THREE.Vector3()).x;
+                const worldPosition = spot.position.clone().applyMatrix4(model.matrixWorld);
+                const worldQuaternion = model.getWorldQuaternion(new THREE.Quaternion()).multiply(localQuaternion);
+                geometry = new DecalGeometry(
+                    spot.object,
+                    worldPosition,
+                    new THREE.Euler().setFromQuaternion(worldQuaternion),
+                    new THREE.Vector3(width * worldScale, height * worldScale, CARD_DEPTH_M * worldScale),
+                );
+                if (!geometry.getAttribute('position')?.count) geometry = null;
+                else {
+                    // DecalGeometry is in world space; the card is a child of the persona.
+                    geometry.applyMatrix4(model.matrixWorld.clone().invert());
+                    geometry.translate(-spot.position.x, -spot.position.y, -spot.position.z);
+                }
+            }
             const holder = new THREE.Group();
-            // a little out from the body, so the card floats just in front of it
-            const out = new THREE.Vector3(0, 0, 1).applyQuaternion(spot.quaternion);
-            holder.position.copy(spot.position).addScaledVector(out, 0.03);
+            holder.position.copy(spot.position);
+            let card;
+            if (geometry) card = new THREE.Mesh(geometry, material);
+            else {
+                // no surface to stick to: a flat card just in front of the spot
+                card = new THREE.Mesh(new THREE.PlaneGeometry(width, height), material);
+                card.quaternion.copy(localQuaternion);
+                card.position.addScaledVector(normal, 0.01);
+            }
+            card.name = `impression-comment-${this.count}`;
+            card.renderOrder = 10 + this.count;
             holder.add(card);
             holder.scale.setScalar(0.001);
             this.group.add(holder);
-            const item = { holder, card, canvas, texture, info, born: performance.now() };
-            this.setSize(item, pxH);
-            this.cards.push(item);
+            this.cards.push({ holder, card, canvas, texture, info, born: performance.now() });
             return holder;
-        }
-        setSize(item, pxH) {
-            item.card.scale.set(CARD_WIDTH_M, CARD_WIDTH_M * (pxH / CARD_PX_W), 1);
         }
         clear() {
             for (const { holder, texture, card } of this.cards) {
@@ -345,22 +380,17 @@
             this.cards = [];
             this.count = 0;
         }
-        /** Pop in, face the viewer, keep "x minutes ago" up to date. */
-        update(now, camera) {
-            const target = new THREE.Vector3();
-            camera.getWorldPosition(target);
-            const parentScale = new THREE.Vector3();
-            this.group.getWorldScale(parentScale);
+        /** Pop in, keep "x minutes ago" up to date. */
+        update(now) {
             const redraw = now - this.lastRedraw > 20000;
             if (redraw) this.lastRedraw = now;
             for (const item of this.cards) {
                 const age = Math.min((now - item.born) / CARD_POP_MS, 1);
                 const c = 1.4; // ease-out-back
                 const grow = Math.max(0.001, 1 + (c + 1) * Math.pow(age - 1, 3) + c * Math.pow(age - 1, 2));
-                item.holder.scale.setScalar(grow / (parentScale.x || 1));
-                item.holder.lookAt(target);
+                item.holder.scale.setScalar(grow);
                 if (redraw) {
-                    this.setSize(item, drawCommentCard(item.canvas, item.info));
+                    drawCommentCard(item.canvas, item.info); // same text, only the time changes
                     item.texture.needsUpdate = true;
                 }
             }
@@ -2418,7 +2448,7 @@
                 }
                 const now = performance.now();
                 this.stepSpotCache(this.renderer.xr.isPresenting ? 2 : 4);
-                this.flowers.update(now, this.camera);
+                this.flowers.update(now);
                 if (this.renderer.xr.isPresenting) {
                     this.updateXRInput();
                     this.xrPanel.update(now);
