@@ -233,8 +233,16 @@
         ctx.arcTo(x, y, x + w, y, r);
         ctx.closePath();
     }
+    // Whole card in the impression colour (same colours as the panel buttons), with text in a
+    // colour that stays easy to read on it.
+    const CARD_THEMES = {
+        Positive: { bg: '#E88AB8', edge: '#b8467f', text: '#2b0a1b', meta: 'rgba(43,10,27,0.7)', avatar: '#ffffff', figure: '#b8467f' },
+        Neutral: { bg: '#87CEEB', edge: '#3f93b8', text: '#0b2a38', meta: 'rgba(11,42,56,0.7)', avatar: '#ffffff', figure: '#3f93b8' },
+        Negative: { bg: '#263A72', edge: '#0f1a3d', text: '#ffffff', meta: 'rgba(255,255,255,0.75)', avatar: '#ffffff', figure: '#263A72' },
+    };
     /** Draws one comment card; returns its height in pixels. */
-    function drawCommentCard(canvas, { name, text, born, color }) {
+    function drawCommentCard(canvas, { name, text, born, category }) {
+        const theme = CARD_THEMES[category] ?? CARD_THEMES.Neutral;
         const ctx = canvas.getContext('2d');
         const W = CARD_PX_W;
         const pad = 22;
@@ -246,26 +254,22 @@
         const H = Math.max(pad * 2 + avatar + 8, pad + 34 + 12 + lines.length * 46 + pad);
         if (canvas.height !== H) canvas.height = H;
         ctx.clearRect(0, 0, W, H);
-        drawRoundRect(ctx, 0, 0, W, H, 16);
-        ctx.fillStyle = '#ffffff';
+        drawRoundRect(ctx, 3, 3, W - 6, H - 6, 16);
+        ctx.fillStyle = theme.bg;
         ctx.fill();
-        // impression colour stripe
-        ctx.save();
-        drawRoundRect(ctx, 0, 0, W, H, 16);
-        ctx.clip();
-        ctx.fillStyle = color;
-        ctx.fillRect(0, 0, 14, H);
-        ctx.restore();
+        ctx.lineWidth = 6;
+        ctx.strokeStyle = theme.edge;
+        ctx.stroke();
         // default avatar: blue-grey circle with a light head and shoulders
         const cx = pad + 6 + avatar / 2;
         const cy = pad + avatar / 2;
         ctx.save();
         ctx.beginPath();
         ctx.arc(cx, cy, avatar / 2, 0, Math.PI * 2);
-        ctx.fillStyle = '#5f87ad';
+        ctx.fillStyle = theme.avatar;
         ctx.fill();
         ctx.clip();
-        ctx.fillStyle = '#e6edf3';
+        ctx.fillStyle = theme.figure;
         ctx.beginPath();
         ctx.arc(cx, cy - avatar * 0.1, avatar * 0.19, 0, Math.PI * 2);
         ctx.fill();
@@ -275,16 +279,16 @@
         ctx.restore();
         // username + time
         ctx.textBaseline = 'alphabetic';
-        ctx.fillStyle = '#202020';
-        ctx.font = `600 34px ${CARD_FONT}`;
+        ctx.fillStyle = theme.text;
+        ctx.font = `700 34px ${CARD_FONT}`;
         ctx.fillText(name, textX, pad + 32);
         const nameW = ctx.measureText(name).width;
-        ctx.fillStyle = '#7a7a7a';
+        ctx.fillStyle = theme.meta;
         ctx.font = `400 28px ${CARD_FONT}`;
         ctx.fillText(timeAgo(Date.now() - born), textX + nameW + 18, pad + 32);
         // comment
-        ctx.fillStyle = '#202020';
-        ctx.font = `400 38px ${CARD_FONT}`;
+        ctx.fillStyle = theme.text;
+        ctx.font = `500 38px ${CARD_FONT}`;
         lines.forEach((line, i) => ctx.fillText(line, textX, pad + 32 + 48 + i * 46));
         return H;
     }
@@ -307,7 +311,7 @@
             const canvas = document.createElement('canvas');
             canvas.width = CARD_PX_W;
             canvas.height = 200;
-            const info = { name: String(this.count), text, born: Date.now(), color: CATEGORY_COLORS[category] };
+            const info = { name: String(this.count), text, born: Date.now(), category };
             const pxH = drawCommentCard(canvas, info);
             const texture = new THREE.CanvasTexture(canvas);
             texture.colorSpace = THREE.SRGBColorSpace;
