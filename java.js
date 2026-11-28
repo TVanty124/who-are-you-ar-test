@@ -420,10 +420,10 @@
     // ---------------------------------------------------------------------------
     const RECOGNITION_LANG = 'en-US';
     const ERROR_MESSAGES = {
-        'not-allowed': 'Microphone permission was denied. Allow microphone access and try again.',
+        'not-allowed': 'Microphone is blocked. Open the link in Google Chrome, click the icon left of the address, allow Microphone, then reload.',
         'service-not-allowed': 'Microphone access is blocked by the browser. Update the site settings and try again.',
         'audio-capture': 'No microphone was found. Check your device and try again.',
-        'no-speech': 'No speech detected. Press and speak again.',
+        'no-speech': 'No speech heard. Speak right after pressing. If the level bar on the laptop does not move when you talk, pick the right microphone in Windows Sound settings (Input).',
         network: 'Speech recognition needs a network connection. Check it and try again.',
         'language-not-supported': 'English (en-US) speech recognition is not supported in this browser.',
         aborted: 'Recording stopped. Press and speak again.',
@@ -550,18 +550,24 @@
             this.stopRequested = false;
             recognition.lang = RECOGNITION_LANG;
             recognition.continuous = false;
-            recognition.interimResults = false;
+            // Live words while speaking, so it is clear the microphone hears something.
+            recognition.interimResults = true;
             recognition.maxAlternatives = 1;
             recognition.onresult = (event) => {
                 let transcript = '';
+                let interim = '';
                 for (let i = event.resultIndex; i < event.results.length; i += 1) {
                     const result = event.results[i];
                     if (result.isFinal)
                         transcript += result[0].transcript;
+                    else
+                        interim += result[0].transcript;
                 }
                 const text = transcript.trim();
                 if (text)
                     void this.process(recognition, text);
+                else if (interim.trim())
+                    this.callbacks.onInterim?.(interim.trim());
             };
             recognition.onerror = (event) => {
                 if (this.resolved)
@@ -640,7 +646,9 @@
     // has to be installed and the GitHub Pages (HTTPS) site can reach it.
     // Both pages must use the same broker and room. Override with ?room=... / ?broker=...
     const DEFAULT_BROKER = 'wss://broker.emqx.io:8084/mqtt';
-    const DEFAULT_ROOM = 'chemical-welfare-who-are-you-g7';
+    // Own room: other copies of the project use 'chemical-welfare-who-are-you-g7', and a station
+    // left open there would also answer this headset (and could answer "no speech" first).
+    const DEFAULT_ROOM = 'who-are-you-ar-test-tvanty124';
     function readConfig() {
         const params = new URLSearchParams(window.location.search);
         return {
@@ -801,6 +809,10 @@
                         this.callbacks.onStatus('Error', 'no answer from the laptop. Try again.');
                     }, 20000);
                 }
+            }
+            else if (event.type === 'interim') {
+                this.active = true;
+                this.callbacks.onInterim?.(event.transcript);
             }
             else if (event.type === 'transcript') {
                 this.callbacks.onTranscript(event.transcript);
@@ -1565,6 +1577,11 @@
                     transcriptElement.textContent = `"${transcript}"`;
                     this.xrPanel.setTranscript(`"${transcript}"`);
                 },
+                onInterim: (text) => {
+                    transcriptElement.hidden = false;
+                    transcriptElement.textContent = `${text}…`;
+                    this.xrPanel.setTranscript(`${text}…`);
+                },
                 onResult: (result) => this.addPatch(result.category, result.transcript),
             };
             if (useLaptopVoiceStation()) {
@@ -1986,8 +2003,13 @@
         };
         const relay = new StationRelay({
             onCommand: (command) => {
-                if (command.type === 'start')
+                if (command.type === 'start') {
+                    if (micElement.dataset.state === 'error') {
+                        relay.send({ type: 'status', status: 'Error', detail: `laptop: ${micElement.textContent}` });
+                        return;
+                    }
                     voice.start();
+                }
                 else
                     voice.stop();
             },
@@ -2002,7 +2024,60 @@
             },
         });
         connectionElement.title = `Room: ${relay.room}`;
+        const micElement = document.getElementById('mic-device');
+        const levelElement = document.getElementById('mic-level');
+        let micReady = false;
+        const MIC_ERRORS = {
+            NotAllowedError: 'Microphone is blocked. Use Google Chrome (not an app\'s built-in browser), click the icon left of the address, allow Microphone, then reload.',
+            SecurityError: 'Microphone is blocked. Use Google Chrome, allow Microphone for this site, then reload.',
+            NotFoundError: 'No microphone found. Plug one in or turn it on in Windows Sound settings (Input), then reload.',
+            NotReadableError: 'The microphone is busy in another app (Zoom, Discord, Quest Link…). Close it, then reload.',
+        };
+        /** Asks for the microphone once, then shows which one is used and a live level bar. */
+        async function checkMicrophone() {
+            if (micReady) return true;
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                const track = stream.getAudioTracks()[0];
+                micElement.textContent = `Microphone: ${track?.label || 'default'}`;
+                micElement.dataset.state = 'ready';
+                const audio = new AudioContext();
+                const analyser = audio.createAnalyser();
+                analyser.fftSize = 512;
+                audio.createMediaStreamSource(stream).connect(analyser);
+                const data = new Uint8Array(analyser.fftSize);
+                const tick = () => {
+                    analyser.getByteTimeDomainData(data);
+                    let peak = 0;
+                    for (const v of data) peak = Math.max(peak, Math.abs(v - 128));
+                    levelElement.style.width = `${Math.min(100, (peak / 64) * 100)}%`;
+                    requestAnimationFrame(tick);
+                };
+                tick();
+                document.addEventListener('click', () => audio.resume(), { once: true });
+                micReady = true;
+                return true;
+            }
+            catch (error) {
+                micElement.textContent = MIC_ERRORS[error?.name] ?? `Microphone problem: ${error?.message ?? error}`;
+                micElement.dataset.state = 'error';
+                return false;
+            }
+        }
+        // If the microphone was allowed before, show the level bar straight away.
+        navigator.permissions?.query({ name: 'microphone' }).then((status) => {
+            if (status.state === 'granted') void checkMicrophone();
+            else if (status.state === 'denied') {
+                micElement.textContent = MIC_ERRORS.NotAllowedError;
+                micElement.dataset.state = 'error';
+            }
+        }).catch(() => {});
         const voice = new VoiceController({
+            onInterim: (text) => {
+                transcriptElement.hidden = false;
+                transcriptElement.textContent = `${text}…`;
+                relay.send({ type: 'interim', transcript: text });
+            },
             onStatus: (status, detail) => {
                 showStatus(status, detail);
                 relay.send({ type: 'status', status, detail });
@@ -2027,7 +2102,13 @@
         }
         else {
             showStatus('Ready', 'press once to allow the microphone');
-            micButton.addEventListener('click', () => voice.toggle());
+            micButton.addEventListener('click', async () => {
+                if (!(await checkMicrophone())) {
+                    showStatus('Error', 'microphone not available, see below');
+                    return;
+                }
+                voice.toggle();
+            });
         }
     }
 
@@ -2049,6 +2130,8 @@
               <div id="voice-transcript" class="voice-transcript" hidden></div>
             </div>
             <div class="ar-container">
+              <div class="mic-meter" aria-hidden="true"><div id="mic-level"></div></div>
+              <div id="mic-device" class="ar-status" data-state="ready" role="status">Microphone: press the button once to allow it</div>
               <div id="station-connection" class="ar-status" data-state="ready" role="status" aria-live="polite">Connecting…</div>
             </div>
           </div>`);

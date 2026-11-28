@@ -237,6 +237,23 @@ button:focus-visible {
   color: rgba(255, 255, 255, 0.75);
 }
 
+/* Live microphone level on the voice station: it should move when you talk. */
+.mic-meter {
+  width: 100%;
+  max-width: 260px;
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+#mic-level {
+  width: 0;
+  height: 100%;
+  background: #9be29b;
+  transition: width 80ms linear;
+}
+
 /* Nothing to show (no AR message, not in AR): drop the empty section. */
 .ar-container:has(#btn-exit-ar[hidden]):has(.ar-status:empty) {
   display: none;
