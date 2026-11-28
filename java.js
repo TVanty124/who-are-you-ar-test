@@ -1279,7 +1279,7 @@
     // microphone and turns speech into text itself with Whisper (asr-worker.js). Recording stops by
     // itself after a short pause once you have spoken, or when you press the button again.
     const SPEECH_LEVEL = 0.02; // RMS level counted as speaking
-    const END_SILENCE_MS = 1100; // pause after speech that ends the recording
+    const END_SILENCE_MS = 750; // pause after speech that ends the recording
     const MAX_RECORD_MS = 9000;
     const NO_SPEECH_MS = 6000;
     class HeadsetVoiceController {
@@ -1294,8 +1294,9 @@
         constructor(callbacks) {
             this.callbacks = callbacks;
             const params = new URLSearchParams(window.location.search);
-            this.model = params.get('model') === 'tiny' ? 'Xenova/whisper-tiny.en' : undefined;
-            this.worker = new Worker(new URL('asr-worker.js', document.baseURI), { type: 'module' });
+            // 'tiny' (default, fastest) or 'base' (?model=base: more accurate, about twice as slow).
+            this.model = params.get('model') === 'base' ? 'base' : 'tiny';
+            this.worker = new Worker(new URL('asr-worker.js?v=2', document.baseURI), { type: 'module' });
             this.worker.onmessage = (event) => this.onWorker(event.data);
             this.worker.onerror = (event) => this.callbacks.onStatus('Error', `speech model could not start (${event.message ?? 'worker error'})`);
             this.worker.postMessage({ type: 'load', model: this.model });
@@ -1310,7 +1311,7 @@
             else if (message.type === 'ready') {
                 this.modelReady = true;
                 if (!this.active && !this.busy) this.callbacks.onStatus('Ready');
-                console.info('[voice] model ready:', message.model);
+                console.info('[voice] model ready:', message.model, 'on', message.device);
             }
             else if (message.type === 'warn') {
                 console.warn('[voice]', message.message);
